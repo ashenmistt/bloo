@@ -92,6 +92,7 @@ func (p *Pane) takeInbox() []byte {
 // io.Pipe) — see the package doc on Terminal.Read.
 func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render.Atlas, x, y, w, h float64, cfg *config.Config, sendInput func([]byte)) *Pane {
 	term := vt.NewCharmTerminal(cols, rows)
+	term.SetDefaultColors(parseHexColor(cfg.Colors.Background), parseHexColor(cfg.Colors.Foreground))
 	p := &Pane{
 		ID: id, Workspace: workspace, Cwd: cwd,
 		Term:    term,

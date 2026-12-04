@@ -2,6 +2,7 @@ package render
 
 import (
 	"image/color"
+	"os"
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/vector"
@@ -78,9 +79,22 @@ type PaneDraw struct {
 	Opacity         float64 // animated fade in/out
 }
 
+// DebugSkipShader bypasses the Kage compositor entirely and blits the
+// raw pane texture with a plain DrawImage, for isolating whether a
+// rendering bug is in the content texture itself or in the shader.
+var DebugSkipShader = os.Getenv("BLOO_SKIP_SHADER") != ""
+
 func DrawPane(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw) {
 	if p.BackgroundColor != nil {
 		fillRoundedRect(dst, p.X, p.Y, p.W, p.H, p.CornerRadius, p.BackgroundColor, p.Opacity)
+	}
+
+	if DebugSkipShader {
+		opts := &ebiten.DrawImageOptions{}
+		opts.GeoM.Translate(p.X, p.Y)
+		opts.ColorScale.ScaleAlpha(float32(p.Opacity))
+		dst.DrawImage(p.Texture, opts)
+		return
 	}
 
 	bounds := p.Texture.Bounds()

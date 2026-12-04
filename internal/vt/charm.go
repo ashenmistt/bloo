@@ -141,6 +141,13 @@ func (t *charmTerminal) IsAltScreen() bool            { return t.em.IsAltScreen(
 func (t *charmTerminal) BackgroundColor() color.Color { return t.em.BackgroundColor() }
 func (t *charmTerminal) ForegroundColor() color.Color { return t.em.ForegroundColor() }
 
+func (t *charmTerminal) SetDefaultColors(bg, fg color.Color) {
+	t.em.SetDefaultBackgroundColor(bg)
+	t.em.SetBackgroundColor(bg)
+	t.em.SetDefaultForegroundColor(fg)
+	t.em.SetForegroundColor(fg)
+}
+
 func (t *charmTerminal) SetCallbacks(cb Callbacks) { t.cb = cb }
 func (t *charmTerminal) Close() error              { return t.em.Close() }
 

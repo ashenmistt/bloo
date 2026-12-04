@@ -103,6 +103,13 @@ type Terminal interface {
 	IsAltScreen() bool
 	BackgroundColor() color.Color
 	ForegroundColor() color.Color
+	// SetDefaultColors sets both the terminal's current and
+	// reset-to-on-OSC-111 default fg/bg. Without this, a fresh
+	// emulator's BackgroundColor()/ForegroundColor() return concrete
+	// black/white (not nil), so a caller's "nil means use my theme"
+	// fallback never triggers and every pane ends up black-on-white
+	// regardless of configured theme colors.
+	SetDefaultColors(bg, fg color.Color)
 
 	SetCallbacks(Callbacks)
 	Close() error

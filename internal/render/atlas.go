@@ -110,7 +110,6 @@ type Atlas struct {
 	fauxBoldItalic bool // true if we had to fake bold/italic (Menlo fallback)
 	size           float64
 	cellW, cellH   float64
-	ascent         float64
 
 	tiles map[glyphKey]*ebiten.Image
 }
@@ -138,7 +137,6 @@ func NewAtlas(size float64) (*Atlas, error) {
 		size:           size,
 		cellW:          cellW,
 		cellH:          cellH,
-		ascent:         m.HAscent,
 		tiles:          make(map[glyphKey]*ebiten.Image),
 	}, nil
 }
@@ -159,21 +157,25 @@ func (a *Atlas) GlyphTile(content string, bold, italic bool, width int) *ebiten.
 	h := int(a.cellH) + 1
 	tile := ebiten.NewImage(w, h)
 
+	// text.Draw already top-aligns the rendering region at (0,0) by
+	// default (LayoutOptions' zero value is AlignStart/AlignStart) —
+	// it internally accounts for the face's ascent. Adding another
+	// +ascent translate on top of that (as this code used to) pushes
+	// every glyph down by a full ascent, off the bottom of this tiny
+	// tile, leaving only a sliver of each character visible.
 	opts := &text.DrawOptions{}
-	opts.GeoM.Translate(0, a.ascent)
 	if a.fauxBoldItalic && italic {
 		// Fake italic: shear the glyph. (Real italic faces are used
 		// whenever JetBrains Mono is installed, see findFontSet.)
-		opts.GeoM.Reset()
 		opts.GeoM.Skew(-0.2, 0)
-		opts.GeoM.Translate(a.cellH*0.2, a.ascent)
+		opts.GeoM.Translate(a.cellH*0.2, 0)
 	}
 	opts.ColorScale.Scale(1, 1, 1, 1)
 	text.Draw(tile, content, face, opts)
 	if a.fauxBoldItalic && bold {
 		// Fake bold: draw a second pass offset by half a pixel.
 		opts2 := &text.DrawOptions{}
-		opts2.GeoM.Translate(0.6, a.ascent)
+		opts2.GeoM.Translate(0.6, 0)
 		opts2.ColorScale.Scale(1, 1, 1, 1)
 		text.Draw(tile, content, face, opts2)
 	}
