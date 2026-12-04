@@ -1,4 +1,4 @@
-// Command glide is the GUI client: it owns the window, the terminal
+// Command bloo is the GUI client: it owns the window, the terminal
 // emulators, the layout, the animations and the GPU renderer.
 package main
 
@@ -14,11 +14,11 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 
-	"glide-go/internal/client"
-	"glide-go/internal/config"
-	"glide-go/internal/hud"
-	"glide-go/internal/input"
-	"glide-go/internal/server"
+	"bloo/internal/client"
+	"bloo/internal/config"
+	"bloo/internal/hud"
+	"bloo/internal/input"
+	"bloo/internal/server"
 )
 
 type game struct {
@@ -46,7 +46,7 @@ func newGame(cl *client.Client, perfLogPath string) *game {
 	if perfLogPath != "" {
 		l, err := hud.NewCSVLogger(perfLogPath)
 		if err != nil {
-			log.Printf("glide: perf log: %v", err)
+			log.Printf("bloo: perf log: %v", err)
 		} else {
 			g.csvLogger = l
 		}
@@ -137,7 +137,7 @@ func (g *game) Draw(screen *ebiten.Image) {
 
 	if debugStderrLog && renderStart.Sub(g.lastStderrLog) >= time.Second {
 		g.lastStderrLog = renderStart
-		log.Printf("glide: fps=%.1f idle=%v", ebiten.ActualFPS(), g.idle)
+		log.Printf("bloo: fps=%.1f idle=%v", ebiten.ActualFPS(), g.idle)
 	}
 }
 
@@ -218,10 +218,10 @@ func readClipboard() (string, error) {
 
 func main() {
 	perfLog := flag.String("perf-log", "", "write per-frame perf stats to this CSV path")
-	socketFlag := flag.String("socket", "", "override the glided socket path (default: $TMPDIR/glide-$UID/glided.sock)")
+	socketFlag := flag.String("socket", "", "override the blood socket path (default: $TMPDIR/bloo-$UID/blood.sock)")
 	sessionFlag := flag.String("session", "main", "session name to attach to")
 	flag.Parse()
-	debugStderrLog = os.Getenv("GLIDE_DEBUG_LOG") != ""
+	debugStderrLog = os.Getenv("BLOO_DEBUG_LOG") != ""
 
 	socketPath := *socketFlag
 	if socketPath == "" {
@@ -230,15 +230,15 @@ func main() {
 
 	cfgPath, err := config.DefaultPath()
 	if err != nil {
-		log.Fatalf("glide: resolving config path: %v", err)
+		log.Fatalf("bloo: resolving config path: %v", err)
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		log.Fatalf("glide: loading config: %v", err)
+		log.Fatalf("bloo: loading config: %v", err)
 	}
 	if w, err := config.WatchFile(cfgPath, 200*time.Millisecond, func(newCfg *config.Config, err error) {
 		if err != nil {
-			log.Printf("glide: config reload: %v", err)
+			log.Printf("bloo: config reload: %v", err)
 			return
 		}
 		*cfg = *newCfg
@@ -248,12 +248,12 @@ func main() {
 
 	cl, err := client.New(cfg, socketPath, *sessionFlag)
 	if err != nil {
-		log.Fatalf("glide: %v", err)
+		log.Fatalf("bloo: %v", err)
 	}
 	defer cl.Close()
 
 	ebiten.SetWindowSize(1280, 800)
-	ebiten.SetWindowTitle("Glide")
+	ebiten.SetWindowTitle("Bloo")
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	ebiten.SetVsyncEnabled(true)
 

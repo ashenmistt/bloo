@@ -1,4 +1,4 @@
-// Package vt defines Glide's terminal-emulator interface and selects an
+// Package vt defines Bloo's terminal-emulator interface and selects an
 // implementation. The spec's preferred backend is libghostty-vt via
 // cgo, built with Zig; this environment has no Zig toolchain available,
 // so per the spec's own fallback clause ("use it only if the libghostty
@@ -46,7 +46,7 @@ const (
 
 type Pos struct{ X, Y int }
 
-// Callbacks mirror the terminal mode changes Glide's client cares about:
+// Callbacks mirror the terminal mode changes Bloo's client cares about:
 // enough to drive the window title, alt-screen texture swap, cursor
 // visibility/style, input encoding (application cursor keys, bracketed
 // paste) and mouse event reporting.

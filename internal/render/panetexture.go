@@ -6,7 +6,7 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/vector"
 
-	"glide-go/internal/vt"
+	"bloo/internal/vt"
 )
 
 // PaneTexture owns the offscreen *ebiten.Image for one pane's terminal

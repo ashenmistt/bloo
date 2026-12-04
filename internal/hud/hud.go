@@ -1,4 +1,4 @@
-// Package hud implements Glide's performance HUD: a small ring of
+// Package hud implements Bloo's performance HUD: a small ring of
 // recent frame timings turned into FPS/p50/p99/dropped-frame stats, an
 // on-screen overlay, and a --perf-log CSV writer with the same numbers.
 package hud

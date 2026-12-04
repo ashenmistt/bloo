@@ -1,8 +1,8 @@
 package client
 
 import (
-	"glide-go/internal/layout"
-	"glide-go/internal/proto"
+	"bloo/internal/layout"
+	"bloo/internal/proto"
 )
 
 // serializedNode mirrors layout.Node for the opaque blob the server

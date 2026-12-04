@@ -1,4 +1,4 @@
-// Package anim implements Glide's animation primitives: a cubic bezier
+// Package anim implements Bloo's animation primitives: a cubic bezier
 // solver (the same model Hyprland and CSS use), a damped-spring
 // alternative, and an AnimatedValue that can be retargeted mid-flight
 // without jumping. It knows nothing about panes, layout or rendering.

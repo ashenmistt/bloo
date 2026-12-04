@@ -1,4 +1,4 @@
-// Package server implements glided: it owns PTYs and shells, keeps
+// Package server implements blood: it owns PTYs and shells, keeps
 // sessions alive across client disconnects, and streams raw PTY bytes
 // over a length-prefixed framing protocol. It never parses terminal
 // output — that's the client's job.
@@ -13,16 +13,16 @@ import (
 	"sync"
 	"syscall"
 
-	"glide-go/internal/proto"
+	"bloo/internal/proto"
 )
 
-// DefaultSocketPath returns $TMPDIR/glide-$UID/glided.sock, per spec.
+// DefaultSocketPath returns $TMPDIR/bloo-$UID/blood.sock, per spec.
 func DefaultSocketPath() string {
 	tmp := os.Getenv("TMPDIR")
 	if tmp == "" {
 		tmp = os.TempDir()
 	}
-	return filepath.Join(tmp, fmt.Sprintf("glide-%d", os.Getuid()), "glided.sock")
+	return filepath.Join(tmp, fmt.Sprintf("bloo-%d", os.Getuid()), "blood.sock")
 }
 
 type Server struct {
@@ -110,7 +110,7 @@ func (s *Server) getOrCreateSession(name string) *Session {
 }
 
 // totalPaneCount is used to decide whether the server should exit after
-// a pane closes ("Exits only on glide kill-server, or when the last pane
+// a pane closes ("Exits only on bloo kill-server, or when the last pane
 // exits.").
 func (s *Server) totalPaneCount() int {
 	s.mu.Lock()
@@ -151,17 +151,17 @@ func (s *Server) handleConn(conn net.Conn) {
 		case proto.MsgHello:
 			var hello proto.Hello
 			if err := proto.DecodeControl(payload, &hello); err != nil {
-				log.Printf("glided: bad Hello: %v", err)
+				log.Printf("blood: bad Hello: %v", err)
 				return
 			}
 			if hello.Version != proto.ProtocolVersion {
-				log.Printf("glided: client %q speaks protocol v%d, server is v%d", hello.ClientName, hello.Version, proto.ProtocolVersion)
+				log.Printf("blood: client %q speaks protocol v%d, server is v%d", hello.ClientName, hello.Version, proto.ProtocolVersion)
 			}
 
 		case proto.MsgAttach:
 			var att proto.Attach
 			if err := proto.DecodeControl(payload, &att); err != nil {
-				log.Printf("glided: bad Attach: %v", err)
+				log.Printf("blood: bad Attach: %v", err)
 				return
 			}
 			session = s.getOrCreateSession(att.Session)
@@ -189,18 +189,18 @@ func (s *Server) handleConn(conn net.Conn) {
 
 		case proto.MsgCreatePane:
 			if session == nil || cw == nil {
-				log.Printf("glided: CreatePane before Attach")
+				log.Printf("blood: CreatePane before Attach")
 				return
 			}
 			var cp proto.CreatePane
 			if err := proto.DecodeControl(payload, &cp); err != nil {
-				log.Printf("glided: bad CreatePane: %v", err)
+				log.Printf("blood: bad CreatePane: %v", err)
 				continue
 			}
 			id := session.allocPaneID()
 			pane, err := spawnPane(id, cp.Workspace, cp.Cwd, cp.Cols, cp.Rows, s.RingCapacity)
 			if err != nil {
-				log.Printf("glided: spawnPane: %v", err)
+				log.Printf("blood: spawnPane: %v", err)
 				continue
 			}
 			pane.onExit = func(exitCode int) {
@@ -268,7 +268,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			return
 
 		default:
-			log.Printf("glided: unexpected message type %v", typ)
+			log.Printf("blood: unexpected message type %v", typ)
 		}
 	}
 }

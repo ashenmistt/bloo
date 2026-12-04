@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"glide-go/internal/proto"
+	"bloo/internal/proto"
 )
 
 // testClient is a minimal hand-rolled client speaking the wire protocol
@@ -66,12 +66,12 @@ func startTestServer(t *testing.T) (srv *Server, socketPath string) {
 	// Unix domain socket paths are capped at ~104 bytes on macOS/BSD;
 	// t.TempDir() embeds the full test name and overflows that, so use a
 	// short directory under /tmp instead.
-	dir, err := os.MkdirTemp("", "glide-test")
+	dir, err := os.MkdirTemp("", "bloo-test")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	socketPath = filepath.Join(dir, "glided.sock")
+	socketPath = filepath.Join(dir, "blood.sock")
 	srv = New(socketPath, 64*1024) // small ring buffer is fine for tests
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
@@ -86,7 +86,7 @@ func startTestServer(t *testing.T) (srv *Server, socketPath string) {
 }
 
 // TestHeadlessEchoReplayAcrossReattach is the exact acceptance scenario
-// from the spec: start glided, create a pane, run `echo hi`, detach,
+// from the spec: start blood, create a pane, run `echo hi`, detach,
 // reattach, and check the replay contains "hi".
 func TestHeadlessEchoReplayAcrossReattach(t *testing.T) {
 	_, socketPath := startTestServer(t)

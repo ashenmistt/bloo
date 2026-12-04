@@ -4,15 +4,15 @@ import (
 	"sync"
 	"time"
 
-	"glide-go/internal/anim"
-	"glide-go/internal/config"
-	"glide-go/internal/input"
-	"glide-go/internal/render"
-	"glide-go/internal/vt"
+	"bloo/internal/anim"
+	"bloo/internal/config"
+	"bloo/internal/input"
+	"bloo/internal/render"
+	"bloo/internal/vt"
 )
 
 // Pane is one terminal: emulator state, its GPU texture, and the
-// animated properties that let it glide around the screen.
+// animated properties that let it bloo around the screen.
 type Pane struct {
 	ID        uint32
 	Workspace int
@@ -34,7 +34,7 @@ type Pane struct {
 	// border color/glow.
 	BorderFocus *anim.AnimatedValue
 
-	CursorX, CursorY             *anim.AnimatedValue // smoothed cursor glide (60ms)
+	CursorX, CursorY             *anim.AnimatedValue // smoothed cursor bloo (60ms)
 	lastCursorCol, lastCursorRow int
 
 	Dirty bool // content changed since last texture render

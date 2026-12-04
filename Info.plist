@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>Glide</string>
+	<string>Bloo</string>
 	<key>CFBundleDisplayName</key>
-	<string>Glide</string>
+	<string>Bloo</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.glide.terminal</string>
+	<string>dev.bloo.terminal</string>
 	<key>CFBundleVersion</key>
 	<string>0.1.0</string>
 	<key>CFBundleShortVersionString</key>
@@ -15,7 +15,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleExecutable</key>
-	<string>glide</string>
+	<string>bloo</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -23,6 +23,6 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>Glide prototype.</string>
+	<string>Bloo prototype.</string>
 </dict>
 </plist>

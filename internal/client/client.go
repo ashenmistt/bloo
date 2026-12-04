@@ -8,12 +8,12 @@ import (
 
 	"github.com/hajimehoshi/ebiten/v2"
 
-	"glide-go/internal/anim"
-	"glide-go/internal/config"
-	"glide-go/internal/input"
-	"glide-go/internal/layout"
-	"glide-go/internal/proto"
-	"glide-go/internal/render"
+	"bloo/internal/anim"
+	"bloo/internal/config"
+	"bloo/internal/input"
+	"bloo/internal/layout"
+	"bloo/internal/proto"
+	"bloo/internal/render"
 )
 
 type outputMsg struct {
@@ -48,7 +48,7 @@ type wsTransition struct {
 	direction float64             // +1 or -1
 }
 
-// Client orchestrates panes, layout, input and animation. cmd/glide's
+// Client orchestrates panes, layout, input and animation. cmd/bloo's
 // Game wraps it with the window/HUD glue.
 type Client struct {
 	cfg  *config.Config
@@ -109,7 +109,7 @@ func New(cfg *config.Config, socketPath, sessionName string) (*Client, error) {
 		winW:             1280, winH: 800,
 	}
 
-	conn, err := Connect(socketPath, "glide", sessionName)
+	conn, err := Connect(socketPath, "bloo", sessionName)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +144,7 @@ func (c *Client) enqueueControl(fn func()) {
 	c.controlMu.Lock()
 	c.controlQueue = append(c.controlQueue, fn)
 	c.controlMu.Unlock()
-	ebiten.ScheduleFrame() //nolint:staticcheck // see cmd/glide's note on FPSModeVsyncOffMinimum
+	ebiten.ScheduleFrame() //nolint:staticcheck // see cmd/bloo's note on FPSModeVsyncOffMinimum
 }
 
 func (c *Client) drainControlQueue() {
@@ -189,7 +189,7 @@ func (c *Client) handleAttachOk(ok proto.AttachOk) {
 		c.pending = append(c.pending, pendingSplit{workspace: c.currentWorkspace, cwd: os.Getenv("HOME")})
 		cols, rows := c.cellsForNewPane(c.currentWorkspace)
 		if err := c.conn.CreatePane(c.currentWorkspace, os.Getenv("HOME"), cols, rows); err != nil {
-			log.Printf("glide: CreatePane: %v", err)
+			log.Printf("bloo: CreatePane: %v", err)
 		}
 	} else {
 		for id := range c.panes {
@@ -219,7 +219,7 @@ func (c *Client) enqueueOutput(paneID uint32, data []byte) {
 	// and drawn even if nothing was animating when it arrived (a
 	// background process printing while idle shouldn't just sit there
 	// stale until the next keypress).
-	ebiten.ScheduleFrame() //nolint:staticcheck // see cmd/glide's note on FPSModeVsyncOffMinimum
+	ebiten.ScheduleFrame() //nolint:staticcheck // see cmd/bloo's note on FPSModeVsyncOffMinimum
 }
 
 // drainOutputQueue moves queued bytes into each target pane's own
@@ -259,7 +259,7 @@ func (c *Client) handlePaneCreated(id uint32) {
 		targetRect := rects[ps.targetPaneID]
 		newTree, err := layout.Split(tree, ps.targetPaneID, id, layoutRect(targetRect))
 		if err != nil {
-			log.Printf("glide: Split: %v", err)
+			log.Printf("bloo: Split: %v", err)
 		} else {
 			c.workspaces[ps.workspace] = newTree
 		}
@@ -305,7 +305,7 @@ func (c *Client) ActionNewPane() {
 	c.pending = append(c.pending, pendingSplit{targetPaneID: target, workspace: ws, cwd: cwd})
 	cols, rows := c.cellsForNewPane(ws)
 	if err := c.conn.CreatePane(ws, cwd, cols, rows); err != nil {
-		log.Printf("glide: CreatePane: %v", err)
+		log.Printf("bloo: CreatePane: %v", err)
 	}
 }
 
@@ -315,7 +315,7 @@ func (c *Client) ActionClosePane() {
 	}
 	id := c.focused
 	if err := c.conn.ClosePane(id); err != nil {
-		log.Printf("glide: ClosePane: %v", err)
+		log.Printf("bloo: ClosePane: %v", err)
 	}
 	c.removePaneFromTree(id)
 }
@@ -497,7 +497,7 @@ func (c *Client) ActionPaste(text string) {
 	}
 	data := input.WrapBracketedPaste([]byte(text), p.BracketedPasteMode)
 	if err := c.conn.Input(p.ID, data); err != nil {
-		log.Printf("glide: paste Input: %v", err)
+		log.Printf("bloo: paste Input: %v", err)
 	}
 }
 
@@ -517,7 +517,7 @@ func (c *Client) SendKey(key input.Key, r rune, mods input.Modifiers) {
 	opts := input.EncodeOptions{ApplicationCursorKeys: p.ApplicationCursorKeys}
 	if data, ok := input.EncodeKey(key, r, mods, opts); ok {
 		if err := c.conn.Input(p.ID, data); err != nil {
-			log.Printf("glide: Input: %v", err)
+			log.Printf("bloo: Input: %v", err)
 		}
 	}
 }
@@ -637,7 +637,7 @@ func (c *Client) panesInWorkspace(ws int) map[uint32]*Pane {
 func (c *Client) saveLayout() {
 	blob := encodeLayoutBlob(c.workspaces, c.zoomed)
 	if err := c.conn.SaveLayout(blob); err != nil {
-		log.Printf("glide: SaveLayout: %v", err)
+		log.Printf("bloo: SaveLayout: %v", err)
 	}
 }
 

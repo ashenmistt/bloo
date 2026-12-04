@@ -1,4 +1,4 @@
-// Package layout implements Glide's binary space partition: a pure
+// Package layout implements Bloo's binary space partition: a pure
 // function from a tree + window size to a target rect per pane. It knows
 // nothing about rendering, animation or the GUI — only geometry.
 package layout

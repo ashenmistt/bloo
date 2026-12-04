@@ -8,7 +8,7 @@ import (
 
 	"github.com/creack/pty"
 
-	"glide-go/internal/proto"
+	"bloo/internal/proto"
 )
 
 const (

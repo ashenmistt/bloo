@@ -4,7 +4,7 @@ import (
 	"net"
 	"sync"
 
-	"glide-go/internal/proto"
+	"bloo/internal/proto"
 )
 
 type outboundFrame struct {

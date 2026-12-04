@@ -1,6 +1,6 @@
 package client
 
-import "glide-go/internal/input"
+import "bloo/internal/input"
 
 // PaneAt hit-tests the current workspace's panes (not the zoomed-out
 // ones, if any pane is zoomed) at screen pixel (x,y).

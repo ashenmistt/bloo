@@ -1,4 +1,4 @@
-APP_NAME := Glide
+APP_NAME := Bloo
 BUNDLE := $(APP_NAME).app
 BIN_DIR := bin
 
@@ -6,21 +6,21 @@ BIN_DIR := bin
 
 build:
 	mkdir -p $(BIN_DIR)
-	go build -o $(BIN_DIR)/glide ./cmd/glide
-	go build -o $(BIN_DIR)/glided ./cmd/glided
+	go build -o $(BIN_DIR)/bloo ./cmd/bloo
+	go build -o $(BIN_DIR)/blood ./cmd/blood
 
 test:
 	go test ./...
 
-# app builds Glide.app, an Info.plist-bearing bundle so macOS treats
+# app builds Bloo.app, an Info.plist-bearing bundle so macOS treats
 # this as a real app: focus, Retina and ProMotion behave correctly,
 # which they do not for a bare `go run` binary.
 app: build
 	rm -rf $(BUNDLE)
 	mkdir -p $(BUNDLE)/Contents/MacOS
 	mkdir -p $(BUNDLE)/Contents/Resources
-	cp $(BIN_DIR)/glide $(BUNDLE)/Contents/MacOS/glide
-	cp $(BIN_DIR)/glided $(BUNDLE)/Contents/MacOS/glided
+	cp $(BIN_DIR)/bloo $(BUNDLE)/Contents/MacOS/bloo
+	cp $(BIN_DIR)/blood $(BUNDLE)/Contents/MacOS/blood
 	cp Info.plist $(BUNDLE)/Contents/Info.plist
 
 run: app

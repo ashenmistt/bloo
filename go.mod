@@ -1,4 +1,4 @@
-module glide-go
+module bloo
 
 go 1.27.2
 

@@ -5,8 +5,8 @@ import (
 
 	"github.com/hajimehoshi/ebiten/v2"
 
-	"glide-go/internal/input"
-	"glide-go/internal/layout"
+	"bloo/internal/input"
+	"bloo/internal/layout"
 )
 
 // Update advances one frame of client-side state: animations, settled
@@ -34,7 +34,7 @@ func (c *Client) pendingOutputRemains() bool {
 func (c *Client) QuitRequested() bool { return c.quitRequested }
 
 // ConsumeToggleHUD reports and clears whether Cmd+Shift+P fired this
-// frame. HUD visibility itself is cmd/glide's concern, not Client's.
+// frame. HUD visibility itself is cmd/bloo's concern, not Client's.
 func (c *Client) ConsumeToggleHUD() bool {
 	v := c.toggleHUDRequested
 	c.toggleHUDRequested = false
@@ -42,9 +42,9 @@ func (c *Client) ConsumeToggleHUD() bool {
 }
 
 // ConsumeCopyRequested/ConsumePasteRequested report and clear
-// Cmd+C/Cmd+V. Reading/writing the system clipboard is cmd/glide's
+// Cmd+C/Cmd+V. Reading/writing the system clipboard is cmd/bloo's
 // concern (it has no business logic of its own, so it lives outside
-// Client); ConsumePasteRequested is paired with a cmd/glide-side
+// Client); ConsumePasteRequested is paired with a cmd/bloo-side
 // clipboard read that then calls ActionPaste(text).
 func (c *Client) ConsumeCopyRequested() bool {
 	v := c.copyRequested

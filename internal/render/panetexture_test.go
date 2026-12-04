@@ -4,7 +4,7 @@ import (
 	"image/color"
 	"testing"
 
-	"glide-go/internal/vt"
+	"bloo/internal/vt"
 )
 
 // TestPaneTextureRendersWithoutPanicking is a smoke test: Ebitengine

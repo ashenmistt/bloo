@@ -1,6 +1,6 @@
 // Package client is the GUI client's orchestration layer: it owns the
-// connection to glided, the set of panes/workspaces, keybind dispatch,
-// and per-frame animation/render driving. cmd/glide is just the window
+// connection to blood, the set of panes/workspaces, keybind dispatch,
+// and per-frame animation/render driving. cmd/bloo is just the window
 // entry point around this.
 package client
 
@@ -12,10 +12,10 @@ import (
 	"sync"
 	"time"
 
-	"glide-go/internal/proto"
+	"bloo/internal/proto"
 )
 
-// ServerConn is a connection to glided: a reader goroutine that
+// ServerConn is a connection to blood: a reader goroutine that
 // dispatches incoming frames to callbacks, and synchronous send
 // methods for outgoing control/data messages.
 type ServerConn struct {
@@ -33,7 +33,7 @@ type ServerConn struct {
 	done chan struct{}
 }
 
-// Connect dials socketPath, starting glided first if nothing is
+// Connect dials socketPath, starting blood first if nothing is
 // listening there yet (per spec: "Started automatically by the client
 // if it isn't running").
 func Connect(socketPath, clientName, sessionName string) (*ServerConn, error) {
@@ -80,14 +80,14 @@ func dialWithAutoStart(socketPath string) (net.Conn, error) {
 }
 
 func startDaemon(socketPath string) error {
-	glidedPath := "glided"
+	bloodPath := "blood"
 	if exe, err := os.Executable(); err == nil {
-		candidate := filepath.Join(filepath.Dir(exe), "glided")
+		candidate := filepath.Join(filepath.Dir(exe), "blood")
 		if _, statErr := os.Stat(candidate); statErr == nil {
-			glidedPath = candidate
+			bloodPath = candidate
 		}
 	}
-	cmd := exec.Command(glidedPath, "-socket", socketPath)
+	cmd := exec.Command(bloodPath, "-socket", socketPath)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	return cmd.Start()

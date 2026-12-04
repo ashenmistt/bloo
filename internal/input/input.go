@@ -45,7 +45,7 @@ const (
 	KeyF12
 )
 
-// Modifiers reports which modifier keys were held. Cmd is Glide's own
+// Modifiers reports which modifier keys were held. Cmd is Bloo's own
 // modifier (see the keybind table) and should already have been consumed
 // by the caller before reaching EncodeKey; it is included here only so
 // callers can assert it was false.

@@ -9,7 +9,7 @@ import (
 // real deadlock: the underlying emulator answers mode/cursor/device
 // queries (DECRQM, DSR, DA, ...) over an internal synchronous io.Pipe.
 // If nothing ever calls Read to drain a reply, the Write that tries to
-// emit it blocks forever — this hung real `glide` the moment nvim sent
+// emit it blocks forever — this hung real `bloo` the moment nvim sent
 // its startup DECRQM probes (modes 2026/2027/2031), which looked like a
 // crash/frozen black screen. Every caller of Write MUST keep draining
 // Read for the terminal's whole lifetime (see client.Pane).

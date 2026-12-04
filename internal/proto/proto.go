@@ -1,4 +1,4 @@
-// Package proto implements Glide's wire protocol: length-prefixed frames
+// Package proto implements Bloo's wire protocol: length-prefixed frames
 // over a Unix socket. Control messages are msgpack-encoded structs; data
 // messages (Input/Output/Replay) carry a pane id header followed by raw
 // bytes that are never re-encoded.

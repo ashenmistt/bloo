@@ -1,6 +1,6 @@
-// Package render holds Glide's GPU-facing pieces: shape helpers, the
+// Package render holds Bloo's GPU-facing pieces: shape helpers, the
 // glyph atlas, and the pane compositor. It is the only package that
-// touches Ebitengine directly outside of cmd/glide's window glue.
+// touches Ebitengine directly outside of cmd/bloo's window glue.
 package render
 
 import "github.com/hajimehoshi/ebiten/v2/vector"

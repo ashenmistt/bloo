@@ -7,7 +7,7 @@ import (
 
 func TestControlRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
-	in := Hello{Version: ProtocolVersion, ClientName: "glide-test"}
+	in := Hello{Version: ProtocolVersion, ClientName: "bloo-test"}
 	if err := WriteControl(&buf, MsgHello, in); err != nil {
 		t.Fatalf("WriteControl: %v", err)
 	}

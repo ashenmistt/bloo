@@ -7,9 +7,9 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/vector"
 
-	"glide-go/internal/config"
-	"glide-go/internal/render"
-	"glide-go/internal/vt"
+	"bloo/internal/config"
+	"bloo/internal/render"
+	"bloo/internal/vt"
 )
 
 // Draw composites every visible pane onto screen and returns how long
@@ -106,7 +106,7 @@ func (c *Client) drawCursor(screen *ebiten.Image, p *Pane, xOffset float64) {
 // own background fill (behind/around panes), so the desktop shows
 // through faintly when combined with ebiten.RunGameOptions{
 // ScreenTransparent: true} — a Hyprland-style translucent window,
-// ported to glide's single window-level compositor. Pane content
+// ported to bloo's single window-level compositor. Pane content
 // itself stays fully opaque (see drawWorkspace's own bg).
 func windowBackgroundColor(cfg *config.Config) color.Color {
 	c := parseHexColor(cfg.Colors.Background)

@@ -1,4 +1,4 @@
-// Package config loads Glide's TOML config, applies defaults for
+// Package config loads Bloo's TOML config, applies defaults for
 // anything missing (a missing file means defaults throughout), and
 // resolves animation event names to concrete bezier curves or springs
 // for internal/anim to drive.
@@ -13,7 +13,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"glide-go/internal/anim"
+	"bloo/internal/anim"
 )
 
 type Font struct {
@@ -42,8 +42,8 @@ type Colors struct {
 
 	// WindowOpacity is the overall window background's alpha (0..1),
 	// composited over whatever's behind it (ScreenTransparent is set
-	// in cmd/glide) — the same role as Hyprland's decoration:opacity
-	// knobs, ported to a single window-level value since glide has no
+	// in cmd/bloo) — the same role as Hyprland's decoration:opacity
+	// knobs, ported to a single window-level value since bloo has no
 	// per-window compositor of its own.
 	WindowOpacity float64
 }
@@ -84,7 +84,7 @@ const (
 	EventWorkspace = "workspace"
 )
 
-// Default returns Glide's built-in defaults, used whenever the config
+// Default returns Bloo's built-in defaults, used whenever the config
 // file is missing or a key is unset within it.
 func Default() *Config {
 	return &Config{
@@ -111,7 +111,7 @@ func Default() *Config {
 				"#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5",
 			},
 			// Hyprland-style translucent background (its blur+opacity
-			// decoration knobs, ported to glide's single window-level
+			// decoration knobs, ported to bloo's single window-level
 			// value): slightly see-through rather than fully opaque.
 			WindowOpacity: 0.92,
 		},
@@ -134,13 +134,13 @@ func Default() *Config {
 	}
 }
 
-// DefaultPath returns ~/.config/glide/config.toml.
+// DefaultPath returns ~/.config/bloo/config.toml.
 func DefaultPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".config", "glide", "config.toml"), nil
+	return filepath.Join(home, ".config", "bloo", "config.toml"), nil
 }
 
 // rawConfig mirrors Config but with pointers on every leaf scalar, so

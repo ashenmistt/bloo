@@ -4,7 +4,7 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 
-	"glide-go/internal/input"
+	"bloo/internal/input"
 )
 
 var specialKeyMap = map[ebiten.Key]input.Key{
