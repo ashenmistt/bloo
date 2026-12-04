@@ -169,3 +169,62 @@ func TestWatchFileReloadsOnSave(t *testing.T) {
 		t.Fatal("timed out waiting for live reload")
 	}
 }
+
+func TestThemeSwitchViaConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	const content = `
+theme = "catppuccin-mocha"
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Colors.Background != "#1e1e2e" {
+		t.Fatalf("Background = %q, want catppuccin-mocha's #1e1e2e", cfg.Colors.Background)
+	}
+}
+
+func TestThemeSwitchStillAllowsExplicitOverride(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	const content = `
+theme = "rose-pine"
+
+[colors]
+background = "#000000"
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Colors.Background != "#000000" {
+		t.Fatalf("Background = %q, want explicit override #000000 to win over theme", cfg.Colors.Background)
+	}
+	// Foreground wasn't explicitly overridden, so it should still come
+	// from the rose-pine theme, not the tokyo-night default.
+	if cfg.Colors.Foreground != "#e0def4" {
+		t.Fatalf("Foreground = %q, want rose-pine's #e0def4", cfg.Colors.Foreground)
+	}
+}
+
+func TestUnknownThemeNameIgnored(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(path, []byte("theme = \"not-a-real-theme\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Colors.Background != Default().Colors.Background {
+		t.Fatalf("expected default theme to be kept for an unknown theme name, got %q", cfg.Colors.Background)
+	}
+}

@@ -89,7 +89,7 @@ type Client struct {
 }
 
 func New(cfg *config.Config, socketPath, sessionName string) (*Client, error) {
-	atlas, err := render.NewAtlas(cfg.Font.Size)
+	atlas, err := render.NewAtlas(cfg.Font.Size, cfg.Font.LineHeight)
 	if err != nil {
 		return nil, err
 	}
@@ -554,7 +554,8 @@ func (c *Client) defaultRectFor(ws int) layout.Rect {
 func (c *Client) cellsForNewPane(ws int) (cols, rows int) {
 	rect := c.defaultRectFor(ws)
 	cw, ch := c.atlas.CellSize()
-	return max(int(rect.W/cw), 1), max(int(rect.H/ch), 1)
+	pad := 2 * c.cfg.Font.InnerPadding
+	return max(int((rect.W-pad)/cw), 1), max(int((rect.H-pad)/ch), 1)
 }
 
 // animateLayoutChange recomputes rects for a workspace and retargets

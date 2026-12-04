@@ -96,7 +96,7 @@ func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render
 	p := &Pane{
 		ID: id, Workspace: workspace, Cwd: cwd,
 		Term:    term,
-		Texture: render.NewPaneTexture(atlas, cols, rows, parseHexColor(cfg.Colors.Foreground), parseHexColor(cfg.Colors.Background)),
+		Texture: render.NewPaneTexture(atlas, cols, rows, parseHexColor(cfg.Colors.Foreground), parseHexColor(cfg.Colors.Background), cfg.Font.InnerPadding),
 		Cols:    cols, Rows: rows,
 		X: anim.NewBezier(x, anim.Snappy, 0), Y: anim.NewBezier(y, anim.Snappy, 0),
 		W: anim.NewBezier(w, anim.Snappy, 0), H: anim.NewBezier(h, anim.Snappy, 0),

@@ -72,7 +72,7 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 			BackgroundColor: bg,
 			GlowStrength:    glow,
 			Brightness:      brightness,
-			Opacity:         p.Opacity.Value(),
+			Opacity:         p.Opacity.Value() * c.cfg.Colors.PaneOpacity,
 		})
 
 		if id == c.focused && !p.Term.CursorHidden() {

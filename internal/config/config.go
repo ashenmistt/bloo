@@ -19,6 +19,13 @@ import (
 type Font struct {
 	Family string
 	Size   float64
+	// LineHeight multiplies the font's natural line height (ascent +
+	// descent + line gap). >1 adds breathing room between rows.
+	LineHeight float64
+	// InnerPadding is empty space (px) between a pane's border and its
+	// first/last row/column of text, on all four sides. Text crammed
+	// against the border is what makes a terminal look cheap.
+	InnerPadding float64
 }
 
 type Gaps struct {
@@ -32,7 +39,26 @@ type Border struct {
 	FocusedColor        string // hex, e.g. "#7aa2f7"
 	UnfocusedColor      string
 	UnfocusedBrightness float64 // 0..1, applied to unfocused pane content
+	UnfocusedSaturation float64 // 0..1, applied to unfocused pane content (1 = full color, 0 = grayscale)
 	CornerRadius        float64
+
+	// GradientColorA/B are the focused border's two-colour gradient
+	// (Hyprland's "borderangle" look). RotationSeconds is how long one
+	// full rotation takes; 0 disables rotation (a static angled
+	// gradient).
+	GradientColorA   string
+	GradientColorB   string
+	RotationSeconds  float64
+
+	// Shadow is a soft drop shadow drawn under each pane in the
+	// compositor shader, so panes look like they float.
+	ShadowRadius  float64 // px, blur softness
+	ShadowOpacity float64 // 0..1
+	ShadowOffsetY float64 // px, downward offset
+
+	// FocusPulseMs is how long the glow briefly flares and settles
+	// when focus changes to a pane.
+	FocusPulseMs int
 }
 
 type Colors struct {
@@ -40,12 +66,15 @@ type Colors struct {
 	Foreground string
 	Palette    [16]string // ANSI 0-15
 
-	// WindowOpacity is the overall window background's alpha (0..1),
-	// composited over whatever's behind it (ScreenTransparent is set
-	// in cmd/bloo) — the same role as Hyprland's decoration:opacity
-	// knobs, ported to a single window-level value since bloo has no
-	// per-window compositor of its own.
+	// WindowOpacity is the alpha (0..1) of the area behind/around panes
+	// (ScreenTransparent is set in cmd/bloo) — 0 means fully clear, so
+	// only the panes themselves are visible floating over the desktop.
 	WindowOpacity float64
+	// PaneOpacity is each pane's own "glass" background alpha (0..1),
+	// independent of WindowOpacity and of the fade-in/out animation
+	// (the two multiply together). This is what gives panes a frosted,
+	// semi-transparent look rather than a solid card.
+	PaneOpacity float64
 }
 
 type Event struct {
@@ -65,6 +94,7 @@ type Animation struct {
 }
 
 type Config struct {
+	Theme     string // one of ThemeNames(); unknown values are ignored (keep defaults)
 	Font      Font
 	Gaps      Gaps
 	Border    Border
@@ -87,33 +117,33 @@ const (
 // Default returns Bloo's built-in defaults, used whenever the config
 // file is missing or a key is unset within it.
 func Default() *Config {
-	return &Config{
-		Font: Font{Family: "JetBrains Mono", Size: 13},
+	cfg := &Config{
+		Theme: "tokyo-night",
+		Font: Font{
+			Family:       "JetBrains Mono",
+			Size:         13,
+			LineHeight:   1.2,
+			InnerPadding: 11,
+		},
 		Gaps: Gaps{Inner: 6, Outer: 12},
 		Border: Border{
-			FocusedWidth:   2,
-			UnfocusedWidth: 1,
-			// Hyprland's actual defaults (general:col.active_border /
-			// col.inactive_border): white focused, dark gray
-			// unfocused, per the user's request to carry these over.
-			FocusedColor:        "#ffffff",
-			UnfocusedColor:      "#444444",
+			FocusedWidth:        2,
+			UnfocusedWidth:      1,
 			UnfocusedBrightness: 0.9,
+			UnfocusedSaturation: 0.7,
 			CornerRadius:        10,
+			RotationSeconds:     10,
+			ShadowRadius:        24,
+			ShadowOpacity:       0.35,
+			ShadowOffsetY:       4,
+			FocusPulseMs:        200,
 		},
 		Colors: Colors{
-			Background: "#1a1b26",
-			Foreground: "#c0caf5",
-			Palette: [16]string{
-				"#15161e", "#f7768e", "#9ece6a", "#e0af68",
-				"#7aa2f7", "#bb9af7", "#7dcfff", "#a9b1d6",
-				"#414868", "#f7768e", "#9ece6a", "#e0af68",
-				"#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5",
-			},
-			// Hyprland-style translucent background (its blur+opacity
-			// decoration knobs, ported to bloo's single window-level
-			// value): slightly see-through rather than fully opaque.
-			WindowOpacity: 0.92,
+			// App chrome is fully clear: only the panes themselves
+			// float over the desktop. Panes get their own frosted
+			// "glass" look via PaneOpacity instead.
+			WindowOpacity: 0,
+			PaneOpacity:   0.82,
 		},
 		Animation: Animation{
 			Curves: map[string][4]float64{
@@ -132,6 +162,8 @@ func Default() *Config {
 		},
 		Keybinds: map[string]string{},
 	}
+	applyThemePreset(cfg, cfg.Theme)
+	return cfg
 }
 
 // DefaultPath returns ~/.config/bloo/config.toml.
@@ -148,6 +180,7 @@ func DefaultPath() (string, error) {
 // zero" and merge accordingly. Map fields (Curves, Events, Keybinds) are
 // merged key-by-key.
 type rawConfig struct {
+	Theme     *string           `toml:"theme"`
 	Font      *rawFont          `toml:"font"`
 	Gaps      *rawGaps          `toml:"gaps"`
 	Border    *rawBorder        `toml:"border"`
@@ -157,8 +190,10 @@ type rawConfig struct {
 }
 
 type rawFont struct {
-	Family *string  `toml:"family"`
-	Size   *float64 `toml:"size"`
+	Family       *string  `toml:"family"`
+	Size         *float64 `toml:"size"`
+	LineHeight   *float64 `toml:"line_height"`
+	InnerPadding *float64 `toml:"inner_padding"`
 }
 
 type rawGaps struct {
@@ -172,7 +207,15 @@ type rawBorder struct {
 	FocusedColor        *string  `toml:"focused_color"`
 	UnfocusedColor      *string  `toml:"unfocused_color"`
 	UnfocusedBrightness *float64 `toml:"unfocused_brightness"`
+	UnfocusedSaturation *float64 `toml:"unfocused_saturation"`
 	CornerRadius        *float64 `toml:"corner_radius"`
+	GradientColorA      *string  `toml:"gradient_color_a"`
+	GradientColorB      *string  `toml:"gradient_color_b"`
+	RotationSeconds     *float64 `toml:"rotation_seconds"`
+	ShadowRadius        *float64 `toml:"shadow_radius"`
+	ShadowOpacity       *float64 `toml:"shadow_opacity"`
+	ShadowOffsetY       *float64 `toml:"shadow_offset_y"`
+	FocusPulseMs        *int     `toml:"focus_pulse_ms"`
 }
 
 type rawColors struct {
@@ -180,6 +223,7 @@ type rawColors struct {
 	Foreground    *string     `toml:"foreground"`
 	Palette       *[16]string `toml:"palette"`
 	WindowOpacity *float64    `toml:"window_opacity"`
+	PaneOpacity   *float64    `toml:"pane_opacity"`
 }
 
 type rawAnimation struct {
@@ -208,6 +252,13 @@ func Load(path string) (*Config, error) {
 	if _, err := toml.Decode(string(data), &raw); err != nil {
 		return nil, fmt.Errorf("config: parsing %s: %w", path, err)
 	}
+	// Apply a theme switch first, so explicit [colors]/[border] fields
+	// below it in the file still win over whatever the theme set.
+	if raw.Theme != nil && *raw.Theme != cfg.Theme {
+		if applyThemePreset(cfg, *raw.Theme) {
+			cfg.Theme = *raw.Theme
+		}
+	}
 	applyRaw(cfg, &raw)
 	return cfg, nil
 }
@@ -219,6 +270,12 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 		}
 		if raw.Font.Size != nil {
 			cfg.Font.Size = *raw.Font.Size
+		}
+		if raw.Font.LineHeight != nil {
+			cfg.Font.LineHeight = *raw.Font.LineHeight
+		}
+		if raw.Font.InnerPadding != nil {
+			cfg.Font.InnerPadding = *raw.Font.InnerPadding
 		}
 	}
 	if raw.Gaps != nil {
@@ -249,6 +306,30 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 		if b.CornerRadius != nil {
 			cfg.Border.CornerRadius = *b.CornerRadius
 		}
+		if b.UnfocusedSaturation != nil {
+			cfg.Border.UnfocusedSaturation = *b.UnfocusedSaturation
+		}
+		if b.GradientColorA != nil {
+			cfg.Border.GradientColorA = *b.GradientColorA
+		}
+		if b.GradientColorB != nil {
+			cfg.Border.GradientColorB = *b.GradientColorB
+		}
+		if b.RotationSeconds != nil {
+			cfg.Border.RotationSeconds = *b.RotationSeconds
+		}
+		if b.ShadowRadius != nil {
+			cfg.Border.ShadowRadius = *b.ShadowRadius
+		}
+		if b.ShadowOpacity != nil {
+			cfg.Border.ShadowOpacity = *b.ShadowOpacity
+		}
+		if b.ShadowOffsetY != nil {
+			cfg.Border.ShadowOffsetY = *b.ShadowOffsetY
+		}
+		if b.FocusPulseMs != nil {
+			cfg.Border.FocusPulseMs = *b.FocusPulseMs
+		}
 	}
 	if raw.Colors != nil {
 		c := raw.Colors
@@ -263,6 +344,9 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 		}
 		if c.WindowOpacity != nil {
 			cfg.Colors.WindowOpacity = *c.WindowOpacity
+		}
+		if c.PaneOpacity != nil {
+			cfg.Colors.PaneOpacity = *c.PaneOpacity
 		}
 	}
 	if raw.Animation != nil {

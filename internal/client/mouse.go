@@ -35,8 +35,9 @@ func (c *Client) CellAt(x, y float64) (paneID uint32, col, row int, ok bool) {
 	}
 	p := c.panes[id]
 	cw, ch := p.Texture.CellSize()
-	col = int((x - p.X.Value()) / cw)
-	row = int((y - p.Y.Value()) / ch)
+	pad := p.Texture.Padding()
+	col = int((x - p.X.Value() - pad) / cw)
+	row = int((y - p.Y.Value() - pad) / ch)
 	return id, col, row, true
 }
 

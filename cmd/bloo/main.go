@@ -34,6 +34,42 @@ type game struct {
 	csvLogger *hud.CSVLogger
 
 	lastStderrLog time.Time
+
+	dragging     bool
+	lastCursorX  int
+	lastCursorY  int
+}
+
+// dragRegionHeight is how tall a strip at the top of the (now
+// undecorated) window still drags it, replacing the native titlebar.
+const dragRegionHeight = 28
+
+// pollWindowDrag implements click-and-drag-to-move now that the window
+// has no native titlebar (SetWindowDecorated(false)). The trick: diff
+// consecutive window-relative CursorPosition samples and add that delta
+// to WindowPosition — after moving the window by the delta, the OS
+// cursor's window-relative coordinate shifts back by about the same
+// amount, so next frame's diff reflects only further real mouse motion.
+func (g *game) pollWindowDrag() {
+	cx, cy := ebiten.CursorPosition()
+
+	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
+		if cy < dragRegionHeight {
+			g.dragging = true
+		}
+	}
+	if inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonLeft) {
+		g.dragging = false
+	}
+
+	if g.dragging && ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft) {
+		dx, dy := cx-g.lastCursorX, cy-g.lastCursorY
+		if dx != 0 || dy != 0 {
+			wx, wy := ebiten.WindowPosition()
+			ebiten.SetWindowPosition(wx+dx, wy+dy)
+		}
+	}
+	g.lastCursorX, g.lastCursorY = cx, cy
 }
 
 func newGame(cl *client.Client, perfLogPath string) *game {
@@ -80,6 +116,7 @@ func (g *game) Update() error {
 		}
 	}
 
+	g.pollWindowDrag()
 	g.pollMouse()
 
 	animating := g.client.Update(dt)
@@ -167,6 +204,10 @@ func (g *game) Layout(outsideWidth, outsideHeight int) (int, int) {
 // asked for them)". Drag-to-select and gap-dragging to resize splits
 // are not implemented (see the final report for scope notes).
 func (g *game) pollMouse() {
+	if g.dragging {
+		return // moving the window, not interacting with a pane
+	}
+
 	x, y := ebiten.CursorPosition()
 	fx, fy := float64(x), float64(y)
 	mods := input.Modifiers{
@@ -175,7 +216,7 @@ func (g *game) pollMouse() {
 		Alt:   ebiten.IsKeyPressed(ebiten.KeyAlt),
 	}
 
-	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
+	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) && y >= dragRegionHeight {
 		if !g.client.SendMouseEvent(input.MousePress, input.MouseLeft, fx, fy, mods) {
 			g.client.FocusAt(fx, fy)
 		}
@@ -270,6 +311,7 @@ func main() {
 	ebiten.SetWindowTitle("Bloo")
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	ebiten.SetVsyncEnabled(true)
+	ebiten.SetWindowDecorated(false) // no native titlebar; see game.pollWindowDrag for the replacement
 
 	g := newGame(cl, *perfLog)
 	if err := ebiten.RunGameWithOptions(g, &ebiten.RunGameOptions{ScreenTransparent: true}); err != nil {

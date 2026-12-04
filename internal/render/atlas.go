@@ -75,6 +75,56 @@ func findFontSet() (*fontSet, bool /* hasRealBoldItalic */, error) {
 	return &fontSet{regular: sources[0]}, false, nil
 }
 
+// findNerdFontSet looks for Hack Nerd Font Mono, used purely as a glyph
+// fallback (via MultiFace) for Powerline/devicon/etc. codepoints that
+// JetBrains Mono doesn't cover — exactly what prompts like Starship
+// need to render icons instead of tofu boxes. It's additive: the
+// primary font (JetBrains Mono, or Menlo) is unaffected, this only
+// fills gaps in its coverage.
+func findNerdFontSet() *fontSet {
+	home, _ := os.UserHomeDir()
+	dirs := []string{
+		filepath.Join(home, "Library", "Fonts"),
+		"/Library/Fonts",
+	}
+	names := map[string]string{
+		"regular":    "HackNerdFontMono-Regular.ttf",
+		"bold":       "HackNerdFontMono-Bold.ttf",
+		"italic":     "HackNerdFontMono-Italic.ttf",
+		"boldItalic": "HackNerdFontMono-BoldItalic.ttf",
+	}
+	paths := map[string]string{}
+	for _, dir := range dirs {
+		for key, name := range names {
+			if _, ok := paths[key]; ok {
+				continue
+			}
+			p := filepath.Join(dir, name)
+			if _, err := os.Stat(p); err == nil {
+				paths[key] = p
+			}
+		}
+	}
+	if len(paths) != 4 {
+		return nil
+	}
+	fs := &fontSet{}
+	var err error
+	if fs.regular, err = loadFaceSource(paths["regular"]); err != nil {
+		return nil
+	}
+	if fs.bold, err = loadFaceSource(paths["bold"]); err != nil {
+		return nil
+	}
+	if fs.italic, err = loadFaceSource(paths["italic"]); err != nil {
+		return nil
+	}
+	if fs.boldItalic, err = loadFaceSource(paths["boldItalic"]); err != nil {
+		return nil
+	}
+	return fs
+}
+
 func loadFaceSource(path string) (*text.GoTextFaceSource, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -110,15 +160,33 @@ type Atlas struct {
 	fauxBoldItalic bool // true if we had to fake bold/italic (Menlo fallback)
 	size           float64
 	cellW, cellH   float64
+	// topInset centers the glyph vertically within a cell taller than
+	// the font's natural line height (lineHeight > 1): half the extra
+	// space goes above the glyph, half below.
+	topInset float64
+
+	// faces[bold][italic] is precomputed once: the primary font, or
+	// (when a Nerd Font was found) a MultiFace trying the primary font
+	// first and falling back to the Nerd Font for glyphs it lacks —
+	// e.g. Starship's Powerline/devicon prompt segments.
+	faces [2][2]text.Face
 
 	tiles map[glyphKey]*ebiten.Image
 }
 
-func NewAtlas(size float64) (*Atlas, error) {
+// NewAtlas creates a glyph atlas at the given font size. lineHeight
+// multiplies the font's natural line height (ascent+descent+line gap);
+// 1.0 is the font's own spacing, >1 adds breathing room between rows.
+func NewAtlas(size, lineHeight float64) (*Atlas, error) {
+	if lineHeight <= 0 {
+		lineHeight = 1
+	}
 	fonts, hasReal, err := findFontSet()
 	if err != nil {
 		return nil, err
 	}
+	nerd := findNerdFontSet()
+
 	face := &text.GoTextFace{Source: fonts.regular, Size: size}
 	m := face.Metrics()
 
@@ -126,19 +194,73 @@ func NewAtlas(size float64) (*Atlas, error) {
 	if cellW <= 0 {
 		cellW = size * 0.6
 	}
-	cellH := m.HAscent + m.HDescent + m.HLineGap
-	if cellH <= 0 {
-		cellH = size * 1.3
+	naturalH := m.HAscent + m.HDescent + m.HLineGap
+	if naturalH <= 0 {
+		naturalH = size * 1.3
 	}
+	cellH := naturalH * lineHeight
 
-	return &Atlas{
+	a := &Atlas{
 		fonts:          fonts,
 		fauxBoldItalic: !hasReal,
 		size:           size,
 		cellW:          cellW,
 		cellH:          cellH,
+		topInset:       (cellH - naturalH) / 2,
 		tiles:          make(map[glyphKey]*ebiten.Image),
-	}, nil
+	}
+
+	primarySrc := func(bold, italic bool) *text.GoTextFaceSource {
+		if a.fauxBoldItalic {
+			return fonts.regular
+		}
+		switch {
+		case bold && italic:
+			return fonts.boldItalic
+		case bold:
+			return fonts.bold
+		case italic:
+			return fonts.italic
+		default:
+			return fonts.regular
+		}
+	}
+	nerdSrc := func(bold, italic bool) *text.GoTextFaceSource {
+		if nerd == nil {
+			return nil
+		}
+		switch {
+		case bold && italic:
+			return nerd.boldItalic
+		case bold:
+			return nerd.bold
+		case italic:
+			return nerd.italic
+		default:
+			return nerd.regular
+		}
+	}
+	for _, bold := range []bool{false, true} {
+		for _, italic := range []bool{false, true} {
+			pf := &text.GoTextFace{Source: primarySrc(bold, italic), Size: size}
+			var face text.Face = pf
+			if ns := nerdSrc(bold, italic); ns != nil {
+				if mf, err := text.NewMultiFace(pf, &text.GoTextFace{Source: ns, Size: size}); err == nil {
+					face = mf
+				}
+			}
+			a.faces[boolIdx(bold)][boolIdx(italic)] = face
+		}
+	}
+
+	return a, nil
+}
+
+func boolIdx(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (a *Atlas) CellSize() (w, h float64) { return a.cellW, a.cellH }
@@ -168,14 +290,16 @@ func (a *Atlas) GlyphTile(content string, bold, italic bool, width int) *ebiten.
 		// Fake italic: shear the glyph. (Real italic faces are used
 		// whenever JetBrains Mono is installed, see findFontSet.)
 		opts.GeoM.Skew(-0.2, 0)
-		opts.GeoM.Translate(a.cellH*0.2, 0)
+		opts.GeoM.Translate(a.cellH*0.2, a.topInset)
+	} else {
+		opts.GeoM.Translate(0, a.topInset)
 	}
 	opts.ColorScale.Scale(1, 1, 1, 1)
 	text.Draw(tile, content, face, opts)
 	if a.fauxBoldItalic && bold {
 		// Fake bold: draw a second pass offset by half a pixel.
 		opts2 := &text.DrawOptions{}
-		opts2.GeoM.Translate(0.6, 0)
+		opts2.GeoM.Translate(0.6, a.topInset)
 		opts2.ColorScale.Scale(1, 1, 1, 1)
 		text.Draw(tile, content, face, opts2)
 	}
@@ -184,18 +308,11 @@ func (a *Atlas) GlyphTile(content string, bold, italic bool, width int) *ebiten.
 	return tile
 }
 
-func (a *Atlas) faceFor(bold, italic bool) *text.GoTextFace {
+func (a *Atlas) faceFor(bold, italic bool) text.Face {
 	if a.fauxBoldItalic {
-		return &text.GoTextFace{Source: a.fonts.regular, Size: a.size}
+		// Menlo fallback has only one real weight; bold/italic are
+		// faked at draw time in GlyphTile instead of face selection.
+		return a.faces[0][0]
 	}
-	switch {
-	case bold && italic:
-		return &text.GoTextFace{Source: a.fonts.boldItalic, Size: a.size}
-	case bold:
-		return &text.GoTextFace{Source: a.fonts.bold, Size: a.size}
-	case italic:
-		return &text.GoTextFace{Source: a.fonts.italic, Size: a.size}
-	default:
-		return &text.GoTextFace{Source: a.fonts.regular, Size: a.size}
-	}
+	return a.faces[boolIdx(bold)][boolIdx(italic)]
 }

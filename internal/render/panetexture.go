@@ -18,6 +18,7 @@ type PaneTexture struct {
 	atlas      *Atlas
 	img        *ebiten.Image
 	cols, rows int
+	padding    float64 // breathing room (px) between the pane border and the text grid
 
 	defaultFg, defaultBg color.Color
 	cursorBlinkOn        bool
@@ -28,10 +29,13 @@ type PaneTexture struct {
 	// coordinates into DrawCursorOverlay.
 }
 
-func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color) *PaneTexture {
+func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color, padding float64) *PaneTexture {
+	if padding < 0 {
+		padding = 0
+	}
 	cellW, cellH := atlas.CellSize()
-	w := int(cellW * float64(cols))
-	h := int(cellH * float64(rows))
+	w := int(cellW*float64(cols) + 2*padding)
+	h := int(cellH*float64(rows) + 2*padding)
 	if w < 1 {
 		w = 1
 	}
@@ -43,6 +47,7 @@ func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Col
 		img:       ebiten.NewImage(w, h),
 		cols:      cols,
 		rows:      rows,
+		padding:   padding,
 		defaultFg: defaultFg,
 		defaultBg: defaultBg,
 	}
@@ -63,8 +68,8 @@ func (pt *PaneTexture) Resize(cols, rows int) {
 		return
 	}
 	cellW, cellH := pt.atlas.CellSize()
-	w := int(cellW * float64(cols))
-	h := int(cellH * float64(rows))
+	w := int(cellW*float64(cols) + 2*pt.padding)
+	h := int(cellH*float64(rows) + 2*pt.padding)
 	if w < 1 {
 		w = 1
 	}
@@ -86,7 +91,11 @@ func (pt *PaneTexture) Render(term vt.Terminal) {
 	if bg == nil {
 		bg = pt.defaultBg
 	}
-	vector.FillRect(pt.img, 0, 0, float32(pt.cols)*float32(cellW), float32(pt.rows)*float32(cellH), bg, false)
+	// Fill the whole texture, padding margin included, so the
+	// breathing-room border around the text is the pane's background
+	// color rather than leftover transparency.
+	bounds := pt.img.Bounds()
+	vector.FillRect(pt.img, 0, 0, float32(bounds.Dx()), float32(bounds.Dy()), bg, false)
 
 	defFg := term.ForegroundColor()
 	if defFg == nil {
@@ -119,7 +128,7 @@ func (pt *PaneTexture) drawCell(cell vt.Cell, col, row int, cellW, cellH float64
 		fg, bgc = bgc, fg
 	}
 
-	px, py := float64(col)*cellW, float64(row)*cellH
+	px, py := float64(col)*cellW+pt.padding, float64(row)*cellH+pt.padding
 	w := cellW * float64(max(cell.Width, 1))
 
 	// Only fill the bg if it differs from the texture's already-filled
@@ -165,7 +174,9 @@ func colorsEqual(a, b color.Color) bool {
 // overlay and to compute click-to-cell mapping for selection.
 func (pt *PaneTexture) CellOrigin(col, row int) (x, y float64) {
 	cellW, cellH := pt.atlas.CellSize()
-	return float64(col) * cellW, float64(row) * cellH
+	return float64(col)*cellW + pt.padding, float64(row)*cellH + pt.padding
 }
 
 func (pt *PaneTexture) CellSize() (w, h float64) { return pt.atlas.CellSize() }
+
+func (pt *PaneTexture) Padding() float64 { return pt.padding }
