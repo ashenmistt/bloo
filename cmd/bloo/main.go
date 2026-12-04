@@ -54,9 +54,23 @@ func newGame(cl *client.Client, perfLogPath string) *game {
 	return g
 }
 
+// maxFrameDT caps the delta time passed to animations. In
+// FPSModeVsyncOffMinimum (the idle state the client spends most of its
+// time in by design), Update is only called on new input or
+// ScheduleFrame — so lastUpdateAt can be stale by a long idle gap. An
+// uncapped dt on the first frame back would be huge, and
+// AnimatedValue.Advance treats "elapsed >= duration" as "done": every
+// in-flight animation would complete in that single giant step, so
+// panes would pop into place instead of animating. Capping dt forces
+// even the first post-idle frame to behave like a normal frame.
+const maxFrameDT = 50 * time.Millisecond
+
 func (g *game) Update() error {
 	now := time.Now()
 	dt := now.Sub(g.lastUpdateAt)
+	if dt > maxFrameDT {
+		dt = maxFrameDT
+	}
 	g.lastUpdateAt = now
 
 	if isCmdShiftPJustPressed() {
