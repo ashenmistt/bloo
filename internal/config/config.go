@@ -1,0 +1,320 @@
+// Package config loads Glide's TOML config, applies defaults for
+// anything missing (a missing file means defaults throughout), and
+// resolves animation event names to concrete bezier curves or springs
+// for internal/anim to drive.
+package config
+
+import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/BurntSushi/toml"
+
+	"glide-go/internal/anim"
+)
+
+type Font struct {
+	Family string
+	Size   float64
+}
+
+type Gaps struct {
+	Inner float64 // px between panes
+	Outer float64 // px from window edge
+}
+
+type Border struct {
+	FocusedWidth        float64
+	UnfocusedWidth      float64
+	FocusedColor        string // hex, e.g. "#7aa2f7"
+	UnfocusedColor      string
+	UnfocusedBrightness float64 // 0..1, applied to unfocused pane content
+	CornerRadius        float64
+}
+
+type Colors struct {
+	Background string
+	Foreground string
+	Palette    [16]string // ANSI 0-15
+
+	// WindowOpacity is the overall window background's alpha (0..1),
+	// composited over whatever's behind it (ScreenTransparent is set
+	// in cmd/glide) — the same role as Hyprland's decoration:opacity
+	// knobs, ported to a single window-level value since glide has no
+	// per-window compositor of its own.
+	WindowOpacity float64
+}
+
+type Event struct {
+	Curve  string        // name into Animation.Curves, or "" for Spring-only events
+	Ms     int           // duration in milliseconds, bezier mode
+	Spring *SpringParams // if set, spring mode overrides Curve/Ms
+}
+
+type SpringParams struct {
+	Stiffness float64
+	Damping   float64
+}
+
+type Animation struct {
+	Curves map[string][4]float64
+	Events map[string]Event
+}
+
+type Config struct {
+	Font      Font
+	Gaps      Gaps
+	Border    Border
+	Colors    Colors
+	Animation Animation
+	Keybinds  map[string]string // action name -> key chord override, e.g. "new_pane" -> "cmd+enter"
+}
+
+// Animation event names, matching the spec's curve/timing table.
+const (
+	EventOpen      = "open"
+	EventClose     = "close"
+	EventFocus     = "focus"
+	EventSwap      = "swap"
+	EventResize    = "resize"
+	EventZoom      = "zoom"
+	EventWorkspace = "workspace"
+)
+
+// Default returns Glide's built-in defaults, used whenever the config
+// file is missing or a key is unset within it.
+func Default() *Config {
+	return &Config{
+		Font: Font{Family: "JetBrains Mono", Size: 13},
+		Gaps: Gaps{Inner: 6, Outer: 12},
+		Border: Border{
+			FocusedWidth:   2,
+			UnfocusedWidth: 1,
+			// Hyprland's actual defaults (general:col.active_border /
+			// col.inactive_border): white focused, dark gray
+			// unfocused, per the user's request to carry these over.
+			FocusedColor:        "#ffffff",
+			UnfocusedColor:      "#444444",
+			UnfocusedBrightness: 0.9,
+			CornerRadius:        10,
+		},
+		Colors: Colors{
+			Background: "#1a1b26",
+			Foreground: "#c0caf5",
+			Palette: [16]string{
+				"#15161e", "#f7768e", "#9ece6a", "#e0af68",
+				"#7aa2f7", "#bb9af7", "#7dcfff", "#a9b1d6",
+				"#414868", "#f7768e", "#9ece6a", "#e0af68",
+				"#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5",
+			},
+			// Hyprland-style translucent background (its blur+opacity
+			// decoration knobs, ported to glide's single window-level
+			// value): slightly see-through rather than fully opaque.
+			WindowOpacity: 0.92,
+		},
+		Animation: Animation{
+			Curves: map[string][4]float64{
+				"snappy": {0.23, 1.0, 0.32, 1.0},
+				"bouncy": {0.05, 0.9, 0.1, 1.05},
+			},
+			Events: map[string]Event{
+				EventOpen:      {Curve: "bouncy", Ms: 220},
+				EventClose:     {Curve: "snappy", Ms: 160},
+				EventFocus:     {Curve: "snappy", Ms: 120},
+				EventSwap:      {Curve: "snappy", Ms: 220},
+				EventResize:    {Curve: "snappy", Ms: 180},
+				EventZoom:      {Curve: "snappy", Ms: 220},
+				EventWorkspace: {Curve: "snappy", Ms: 260},
+			},
+		},
+		Keybinds: map[string]string{},
+	}
+}
+
+// DefaultPath returns ~/.config/glide/config.toml.
+func DefaultPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config", "glide", "config.toml"), nil
+}
+
+// rawConfig mirrors Config but with pointers on every leaf scalar, so
+// Load can tell "absent from the TOML file" (nil) apart from "explicitly
+// zero" and merge accordingly. Map fields (Curves, Events, Keybinds) are
+// merged key-by-key.
+type rawConfig struct {
+	Font      *rawFont          `toml:"font"`
+	Gaps      *rawGaps          `toml:"gaps"`
+	Border    *rawBorder        `toml:"border"`
+	Colors    *rawColors        `toml:"colors"`
+	Animation *rawAnimation     `toml:"animation"`
+	Keybinds  map[string]string `toml:"keybinds"`
+}
+
+type rawFont struct {
+	Family *string  `toml:"family"`
+	Size   *float64 `toml:"size"`
+}
+
+type rawGaps struct {
+	Inner *float64 `toml:"inner"`
+	Outer *float64 `toml:"outer"`
+}
+
+type rawBorder struct {
+	FocusedWidth        *float64 `toml:"focused_width"`
+	UnfocusedWidth      *float64 `toml:"unfocused_width"`
+	FocusedColor        *string  `toml:"focused_color"`
+	UnfocusedColor      *string  `toml:"unfocused_color"`
+	UnfocusedBrightness *float64 `toml:"unfocused_brightness"`
+	CornerRadius        *float64 `toml:"corner_radius"`
+}
+
+type rawColors struct {
+	Background    *string     `toml:"background"`
+	Foreground    *string     `toml:"foreground"`
+	Palette       *[16]string `toml:"palette"`
+	WindowOpacity *float64    `toml:"window_opacity"`
+}
+
+type rawAnimation struct {
+	Curves map[string][4]float64 `toml:"curves"`
+	Events map[string]rawEvent   `toml:"events"`
+}
+
+type rawEvent struct {
+	Curve  *string       `toml:"curve"`
+	Ms     *int          `toml:"ms"`
+	Spring *SpringParams `toml:"spring"`
+}
+
+// Load reads path and merges it onto Default(). A missing file is not an
+// error: it simply means defaults throughout.
+func Load(path string) (*Config, error) {
+	cfg := Default()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cfg, nil
+		}
+		return nil, err
+	}
+	var raw rawConfig
+	if _, err := toml.Decode(string(data), &raw); err != nil {
+		return nil, fmt.Errorf("config: parsing %s: %w", path, err)
+	}
+	applyRaw(cfg, &raw)
+	return cfg, nil
+}
+
+func applyRaw(cfg *Config, raw *rawConfig) {
+	if raw.Font != nil {
+		if raw.Font.Family != nil {
+			cfg.Font.Family = *raw.Font.Family
+		}
+		if raw.Font.Size != nil {
+			cfg.Font.Size = *raw.Font.Size
+		}
+	}
+	if raw.Gaps != nil {
+		if raw.Gaps.Inner != nil {
+			cfg.Gaps.Inner = *raw.Gaps.Inner
+		}
+		if raw.Gaps.Outer != nil {
+			cfg.Gaps.Outer = *raw.Gaps.Outer
+		}
+	}
+	if raw.Border != nil {
+		b := raw.Border
+		if b.FocusedWidth != nil {
+			cfg.Border.FocusedWidth = *b.FocusedWidth
+		}
+		if b.UnfocusedWidth != nil {
+			cfg.Border.UnfocusedWidth = *b.UnfocusedWidth
+		}
+		if b.FocusedColor != nil {
+			cfg.Border.FocusedColor = *b.FocusedColor
+		}
+		if b.UnfocusedColor != nil {
+			cfg.Border.UnfocusedColor = *b.UnfocusedColor
+		}
+		if b.UnfocusedBrightness != nil {
+			cfg.Border.UnfocusedBrightness = *b.UnfocusedBrightness
+		}
+		if b.CornerRadius != nil {
+			cfg.Border.CornerRadius = *b.CornerRadius
+		}
+	}
+	if raw.Colors != nil {
+		c := raw.Colors
+		if c.Background != nil {
+			cfg.Colors.Background = *c.Background
+		}
+		if c.Foreground != nil {
+			cfg.Colors.Foreground = *c.Foreground
+		}
+		if c.Palette != nil {
+			cfg.Colors.Palette = *c.Palette
+		}
+		if c.WindowOpacity != nil {
+			cfg.Colors.WindowOpacity = *c.WindowOpacity
+		}
+	}
+	if raw.Animation != nil {
+		maps.Copy(cfg.Animation.Curves, raw.Animation.Curves)
+		for name, ev := range raw.Animation.Events {
+			merged := cfg.Animation.Events[name]
+			if ev.Curve != nil {
+				merged.Curve = *ev.Curve
+			}
+			if ev.Ms != nil {
+				merged.Ms = *ev.Ms
+			}
+			if ev.Spring != nil {
+				merged.Spring = ev.Spring
+			}
+			cfg.Animation.Events[name] = merged
+		}
+	}
+	maps.Copy(cfg.Keybinds, raw.Keybinds)
+}
+
+// EventSpec is the resolved, ready-to-use form of an Event: either a
+// bezier curve with a duration, or a spring.
+type EventSpec struct {
+	UseSpring bool
+	Spring    anim.Spring
+	Curve     anim.Bezier
+	Duration  time.Duration
+}
+
+// Resolve looks up an animation event by name (one of the Event*
+// constants) and resolves its curve name against Animation.Curves. If
+// the event or curve is unknown, it falls back to anim.Snappy at 200ms so
+// a typo in config never breaks animation entirely.
+func (c *Config) Resolve(eventName string) EventSpec {
+	ev, ok := c.Animation.Events[eventName]
+	if !ok {
+		return EventSpec{Curve: anim.Snappy, Duration: 200 * time.Millisecond}
+	}
+	if ev.Spring != nil {
+		return EventSpec{
+			UseSpring: true,
+			Spring:    anim.Spring{Stiffness: ev.Spring.Stiffness, Damping: ev.Spring.Damping},
+		}
+	}
+	curve, ok := c.Animation.Curves[ev.Curve]
+	if !ok {
+		curve4 := [4]float64{anim.Snappy.X1, anim.Snappy.Y1, anim.Snappy.X2, anim.Snappy.Y2}
+		curve = curve4
+	}
+	return EventSpec{
+		Curve:    anim.Bezier{X1: curve[0], Y1: curve[1], X2: curve[2], Y2: curve[3]},
+		Duration: time.Duration(ev.Ms) * time.Millisecond,
+	}
+}
