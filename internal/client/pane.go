@@ -12,7 +12,7 @@ import (
 )
 
 // Pane is one terminal: emulator state, its GPU texture, and the
-// animated properties that let it bloo around the screen.
+// animated properties that let it glide around the screen.
 type Pane struct {
 	ID        uint32
 	Workspace int
@@ -33,9 +33,21 @@ type Pane struct {
 	// BorderFocus crossfades 0 (unfocused) -> 1 (focused) for the
 	// border color/glow.
 	BorderFocus *anim.AnimatedValue
+	// PulseGlow briefly flares (jumps to 1, decays to 0) on a focus
+	// change, added on top of BorderFocus's steady glow so the new
+	// focus "pops" for a moment before settling.
+	PulseGlow *anim.AnimatedValue
 
-	CursorX, CursorY             *anim.AnimatedValue // smoothed cursor bloo (60ms)
+	CursorX, CursorY             *anim.AnimatedValue // smoothed cursor glide (60ms)
 	lastCursorCol, lastCursorRow int
+
+	// CursorTrail is a short history of recent cursor positions, each
+	// with how long ago it was recorded, for a fading motion smear
+	// behind the cursor as it moves (à la Neovide/Ghostty).
+	CursorTrail      []cursorTrailSample
+	lastTrailX       float64
+	lastTrailY       float64
+	trailInitialized bool
 
 	Dirty bool // content changed since last texture render
 
@@ -103,6 +115,7 @@ func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render
 		Opacity:     anim.NewBezier(1, anim.Snappy, 0),
 		Scale:       anim.NewBezier(1, anim.Snappy, 0),
 		BorderFocus: anim.NewBezier(0, anim.Snappy, 0),
+		PulseGlow:   anim.NewBezier(0, anim.Snappy, 0),
 		CursorX:     anim.NewBezier(0, anim.Linear, 0.06),
 		CursorY:     anim.NewBezier(0, anim.Linear, 0.06),
 		Dirty:       true,
@@ -166,6 +179,48 @@ func (p *Pane) SyncCursorTarget() {
 	cw, ch := p.Texture.CellSize()
 	p.CursorX.SetTarget(float64(pos.X) * cw)
 	p.CursorY.SetTarget(float64(pos.Y) * ch)
+}
+
+type cursorTrailSample struct {
+	x, y float64
+	age  float64 // seconds since recorded
+}
+
+const (
+	cursorTrailLifetime  = 0.12 // seconds a smear sample stays visible
+	cursorTrailMinJump   = 1.5  // px of movement before a new sample is recorded
+	cursorTrailMaxLength = 8
+)
+
+// recordCursorTrailSample ages existing trail samples, drops expired
+// ones, and records a new one if the (already-smoothed) cursor position
+// moved meaningfully since the last sample — so a stationary cursor
+// doesn't accumulate a pointless trail.
+func (p *Pane) recordCursorTrailSample(dt float64) {
+	x, y := p.CursorX.Value(), p.CursorY.Value()
+
+	kept := p.CursorTrail[:0]
+	for _, s := range p.CursorTrail {
+		s.age += dt
+		if s.age < cursorTrailLifetime {
+			kept = append(kept, s)
+		}
+	}
+	p.CursorTrail = kept
+
+	if !p.trailInitialized {
+		p.lastTrailX, p.lastTrailY, p.trailInitialized = x, y, true
+		return
+	}
+	dx, dy := x-p.lastTrailX, y-p.lastTrailY
+	if dx*dx+dy*dy < cursorTrailMinJump*cursorTrailMinJump {
+		return
+	}
+	p.lastTrailX, p.lastTrailY = x, y
+	if len(p.CursorTrail) >= cursorTrailMaxLength {
+		p.CursorTrail = p.CursorTrail[1:]
+	}
+	p.CursorTrail = append(p.CursorTrail, cursorTrailSample{x: x, y: y})
 }
 
 // RectSettled reports whether the pane's position/size animation has

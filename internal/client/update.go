@@ -1,6 +1,7 @@
 package client
 
 import (
+	"math"
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -86,16 +87,29 @@ func (c *Client) Update(dt time.Duration) (stillAnimating bool) {
 		p.Opacity.Advance(dtSec)
 		p.Scale.Advance(dtSec)
 		p.BorderFocus.Advance(dtSec)
+		p.PulseGlow.Advance(dtSec)
 		p.SyncCursorTarget()
 		p.CursorX.Advance(dtSec)
 		p.CursorY.Advance(dtSec)
+		p.recordCursorTrailSample(dtSec)
 
 		if !p.X.Done() || !p.Y.Done() || !p.W.Done() || !p.H.Done() ||
 			!p.Opacity.Done() || !p.Scale.Done() || !p.BorderFocus.Done() ||
-			!p.CursorX.Done() || !p.CursorY.Done() {
+			!p.PulseGlow.Done() || !p.CursorX.Done() || !p.CursorY.Done() {
 			stillAnimating = true
 		}
 	}
+
+	// The border gradient's angle is derived from wall-clock time, not
+	// accumulated per-frame dt: it needs to read correctly however
+	// irregularly frames arrive (including right after an idle gap),
+	// and — deliberately — does NOT force continuous rendering just to
+	// keep it spinning. The spec's "~0% CPU when idle" is a hard
+	// requirement; a purely cosmetic rotating border is not worth
+	// keeping the display link alive for. It animates smoothly whenever
+	// the app is already rendering for some other reason, and simply
+	// holds its angle during true idle.
+	c.borderAngle = math.Mod(time.Since(c.startedAt).Seconds()*2*math.Pi/max(c.cfg.Border.RotationSeconds, 0.001), 2*math.Pi)
 
 	c.settleResizes()
 	c.reapClosedPanes()

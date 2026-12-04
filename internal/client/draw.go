@@ -50,15 +50,21 @@ func (c *Client) drawTransition(screen *ebiten.Image) {
 }
 
 func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
-	focusedColor := parseHexColor(c.cfg.Border.FocusedColor)
 	unfocusedColor := parseHexColor(c.cfg.Border.UnfocusedColor)
+	gradA := parseHexColor(c.cfg.Border.GradientColorA)
+	gradB := parseHexColor(c.cfg.Border.GradientColorB)
 	bg := parseHexColor(c.cfg.Colors.Background)
+	shadowColor := color.Black
 
 	for id, p := range c.panesInWorkspace(ws) {
-		borderColor := lerpColor(unfocusedColor, focusedColor, p.BorderFocus.Value())
-		brightness := lerpF(c.cfg.Border.UnfocusedBrightness, 1.0, p.BorderFocus.Value())
-		borderWidth := lerpF(c.cfg.Border.UnfocusedWidth, c.cfg.Border.FocusedWidth, p.BorderFocus.Value())
-		glow := p.BorderFocus.Value() * 0.6
+		focus := p.BorderFocus.Value()
+		brightness := lerpF(c.cfg.Border.UnfocusedBrightness, 1.0, focus)
+		saturation := lerpF(c.cfg.Border.UnfocusedSaturation, 1.0, focus)
+		borderWidth := lerpF(c.cfg.Border.UnfocusedWidth, c.cfg.Border.FocusedWidth, focus)
+		// Steady glow while focused, plus a brief flare that decays
+		// just after a focus change (PulseGlow jumps to 1 and eases
+		// back to 0 — see setFocus).
+		glow := focus*0.6 + p.PulseGlow.Value()*0.8
 
 		render.DrawPane(screen, c.shader, render.PaneDraw{
 			Texture:         p.Texture.Image(),
@@ -68,16 +74,50 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 			H:               p.H.Value(),
 			CornerRadius:    c.cfg.Border.CornerRadius,
 			BorderWidth:     borderWidth,
-			BorderColor:     colorToFloats(borderColor),
+			UnfocusedColor:  colorToFloats(unfocusedColor),
+			GradientColorA:  colorToFloats(gradA),
+			GradientColorB:  colorToFloats(gradB),
+			Angle:           c.borderAngle,
+			FocusAmount:     focus,
 			BackgroundColor: bg,
 			GlowStrength:    glow,
 			Brightness:      brightness,
+			Saturation:      saturation,
 			Opacity:         p.Opacity.Value() * c.cfg.Colors.PaneOpacity,
+			ShadowColor:     shadowColor,
+			ShadowRadius:    c.cfg.Border.ShadowRadius,
+			ShadowOffsetY:   c.cfg.Border.ShadowOffsetY,
 		})
 
 		if id == c.focused && !p.Term.CursorHidden() {
+			c.drawCursorTrail(screen, p, xOffset)
 			c.drawCursor(screen, p, xOffset)
 		}
+	}
+}
+
+func (c *Client) drawCursorTrail(screen *ebiten.Image, p *Pane, xOffset float64) {
+	if len(p.CursorTrail) == 0 {
+		return
+	}
+	cw, ch := p.Texture.CellSize()
+	r, g, b, _ := parseHexColor(c.cfg.Border.FocusedColor).RGBA()
+	for _, s := range p.CursorTrail {
+		t := 1 - s.age/cursorTrailLifetime // 1 = just recorded, 0 = about to expire
+		if t <= 0 {
+			continue
+		}
+		// color.RGBA's fields are alpha-premultiplied by convention, so
+		// the RGB channels must be scaled down along with A, not left
+		// at full brightness with only A reduced.
+		af := t * 0.35
+		faded := color.RGBA{
+			R: uint8(float64(r>>8) * af), G: uint8(float64(g>>8) * af), B: uint8(float64(b>>8) * af),
+			A: uint8(af * 0xff),
+		}
+		px := p.X.Value() + xOffset + s.x
+		py := p.Y.Value() + s.y
+		vector.FillRect(screen, float32(px), float32(py), float32(cw), float32(ch), faded, false)
 	}
 }
 
@@ -111,10 +151,10 @@ func (c *Client) drawCursor(screen *ebiten.Image, p *Pane, xOffset float64) {
 func windowBackgroundColor(cfg *config.Config) color.Color {
 	c := parseHexColor(cfg.Colors.Background)
 	r, g, b, _ := c.RGBA()
+	// 0 is a legitimate, intentional value here (fully clear chrome,
+	// the default) — unlike PaneOpacity, there is no "unset" sentinel
+	// to recover, so this does not fall back to 1 when alpha is 0.
 	alpha := cfg.Colors.WindowOpacity
-	if alpha <= 0 {
-		alpha = 1
-	}
 	return color.RGBA{
 		R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8),
 		A: uint8(alpha * 0xff),

@@ -75,6 +75,9 @@ type Client struct {
 
 	sessionName string
 
+	startedAt   time.Time
+	borderAngle float64 // radians; see Update's comment on how this is derived
+
 	outputMu    sync.Mutex
 	outputQueue []outputMsg
 
@@ -106,6 +109,7 @@ func New(cfg *config.Config, socketPath, sessionName string) (*Client, error) {
 		currentWorkspace: 1,
 		dispatcher:       NewDispatcher(),
 		sessionName:      sessionName,
+		startedAt:        time.Now(),
 		winW:             1280, winH: 800,
 	}
 
@@ -382,6 +386,11 @@ func (c *Client) setFocus(id uint32) {
 		spec := c.cfg.Resolve(config.EventFocus)
 		reconfigure(p.BorderFocus, spec)
 		p.BorderFocus.SetTarget(1)
+
+		pulseSeconds := float64(c.cfg.Border.FocusPulseMs) / 1000
+		p.PulseGlow.Jump(1)
+		p.PulseGlow.Reconfigure(anim.Snappy, pulseSeconds)
+		p.PulseGlow.SetTarget(0)
 	}
 }
 

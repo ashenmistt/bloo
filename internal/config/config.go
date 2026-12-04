@@ -46,9 +46,9 @@ type Border struct {
 	// (Hyprland's "borderangle" look). RotationSeconds is how long one
 	// full rotation takes; 0 disables rotation (a static angled
 	// gradient).
-	GradientColorA   string
-	GradientColorB   string
-	RotationSeconds  float64
+	GradientColorA  string
+	GradientColorB  string
+	RotationSeconds float64
 
 	// Shadow is a soft drop shadow drawn under each pane in the
 	// compositor shader, so panes look like they float.

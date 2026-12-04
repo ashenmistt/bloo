@@ -35,9 +35,9 @@ type game struct {
 
 	lastStderrLog time.Time
 
-	dragging     bool
-	lastCursorX  int
-	lastCursorY  int
+	dragging    bool
+	lastCursorX int
+	lastCursorY int
 }
 
 // dragRegionHeight is how tall a strip at the top of the (now

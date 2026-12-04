@@ -8,10 +8,10 @@ package config
 type themePreset struct {
 	Background, Foreground string
 	Palette                [16]string
-	FocusedColor            string
-	UnfocusedColor          string
-	GradientColorA          string
-	GradientColorB          string
+	FocusedColor           string
+	UnfocusedColor         string
+	GradientColorA         string
+	GradientColorB         string
 }
 
 var themePresets = map[string]themePreset{
