@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"os"
 	"path/filepath"
 
@@ -230,6 +231,16 @@ func NewAtlas(size, lineHeight float64) (*Atlas, error) {
 	}
 	cellH := naturalH * lineHeight
 
+	// Snap both to whole pixels. Cell positions are col*cellW/row*cellH,
+	// so a fractional cellW/cellH accumulates fractional destination
+	// pixel offsets as col/row grow; combined with DrawTriangles'
+	// default nearest-neighbor sampling (no interpolation), that makes
+	// glyphs land on inconsistent sub-pixel offsets from cell to cell —
+	// visibly uneven/jagged text, rather than the clean pixel-grid
+	// alignment real terminal renderers rely on for crisp glyphs.
+	cellW = math.Round(cellW)
+	cellH = math.Round(cellH)
+
 	atlasImg := ebiten.NewImage(atlasSize, atlasSize)
 	whiteRect := image.Rect(0, 0, whitePatchSize, whitePatchSize)
 	atlasImg.SubImage(whiteRect).(*ebiten.Image).Fill(color.White)
@@ -240,7 +251,7 @@ func NewAtlas(size, lineHeight float64) (*Atlas, error) {
 		size:           size,
 		cellW:          cellW,
 		cellH:          cellH,
-		topInset:       (cellH - naturalH) / 2,
+		topInset:       math.Round((cellH - naturalH) / 2),
 		image:          atlasImg,
 		rects:          make(map[glyphKey]image.Rectangle),
 		packX:          whitePatchSize, // start packing glyphs right after the white patch
