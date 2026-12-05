@@ -1,10 +1,10 @@
 package render
 
 import (
+	"image"
 	"image/color"
 
 	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/hajimehoshi/ebiten/v2/vector"
 
 	"bloo/internal/vt"
 )
@@ -14,6 +14,14 @@ import (
 // texture ... Only panes whose content changed re-render their
 // texture." Re-rendering is coarse (whole texture, not per-cell diff),
 // which is a deliberate simplification for this prototype.
+//
+// The whole grid — background fills, glyphs, underline/strikethrough —
+// is batched into vertex/index buffers (reused across frames, not
+// reallocated) and drawn in one DrawTriangles call against the shared
+// Atlas image, per the spec's own stated design ("batch quads, one
+// DrawTriangles call per pane") and matching how real terminal
+// renderers (Ghostty, Alacritty) avoid thousands of tiny per-cell draw
+// calls a frame.
 type PaneTexture struct {
 	atlas      *Atlas
 	img        *ebiten.Image
@@ -21,12 +29,12 @@ type PaneTexture struct {
 	padding    float64 // breathing room (px) between the pane border and the text grid
 
 	defaultFg, defaultBg color.Color
-	cursorBlinkOn        bool
 
-	// cursorPos tracks where to draw the smoothed cursor; the actual
-	// smoothing (gliding between cells over 60ms) lives in the caller's
-	// animation layer, which feeds already-interpolated pixel
-	// coordinates into DrawCursorOverlay.
+	// vertices/indices are reused across Render calls (truncated to
+	// length 0, capacity kept) to avoid steady-state per-frame
+	// allocations once warmed up.
+	vertices []ebiten.Vertex
+	indices  []uint16
 }
 
 func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color, padding float64) *PaneTexture {
@@ -91,22 +99,25 @@ func (pt *PaneTexture) Render(term vt.Terminal) {
 	if bg == nil {
 		bg = pt.defaultBg
 	}
-	// Fill the whole texture, padding margin included, so the
-	// breathing-room border around the text is the pane's background
-	// color rather than leftover transparency.
-	bounds := pt.img.Bounds()
-	vector.FillRect(pt.img, 0, 0, float32(bounds.Dx()), float32(bounds.Dy()), bg, false)
-
 	defFg := term.ForegroundColor()
 	if defFg == nil {
 		defFg = pt.defaultFg
 	}
 
+	pt.vertices = pt.vertices[:0]
+	pt.indices = pt.indices[:0]
+
+	// Base layer: the whole texture (padding margin included) in the
+	// pane's background color, so the breathing-room border around the
+	// text is that color rather than leftover transparency.
+	bounds := pt.img.Bounds()
+	pt.appendQuad(0, 0, float32(bounds.Dx()), float32(bounds.Dy()), pt.atlas.WhiteRect, bg)
+
 	for y := 0; y < pt.rows; y++ {
 		x := 0
 		for x < pt.cols {
 			cell := term.CellAt(x, y)
-			pt.drawCell(cell, x, y, cellW, cellH, defFg, bg)
+			pt.appendCell(cell, x, y, cellW, cellH, defFg, bg)
 			if cell.Width > 1 {
 				x += cell.Width
 			} else {
@@ -114,9 +125,11 @@ func (pt *PaneTexture) Render(term vt.Terminal) {
 			}
 		}
 	}
+
+	pt.img.DrawTriangles(pt.vertices, pt.indices, pt.atlas.Image(), nil)
 }
 
-func (pt *PaneTexture) drawCell(cell vt.Cell, col, row int, cellW, cellH float64, defFg, defBg color.Color) {
+func (pt *PaneTexture) appendCell(cell vt.Cell, col, row int, cellW, cellH float64, defFg, defBg color.Color) {
 	fg, bgc := cell.Fg, cell.Bg
 	if fg == nil {
 		fg = defFg
@@ -128,36 +141,78 @@ func (pt *PaneTexture) drawCell(cell vt.Cell, col, row int, cellW, cellH float64
 		fg, bgc = bgc, fg
 	}
 
-	px, py := float64(col)*cellW+pt.padding, float64(row)*cellH+pt.padding
-	w := cellW * float64(max(cell.Width, 1))
+	px, py := float32(float64(col)*cellW+pt.padding), float32(float64(row)*cellH+pt.padding)
+	w := float32(cellW * float64(max(cell.Width, 1)))
+	ch := float32(cellH)
 
 	// Only fill the bg if it differs from the texture's already-filled
-	// default background, to avoid redundant draws on every cell.
+	// default background, to avoid redundant (if cheap) quads.
 	if !colorsEqual(bgc, defBg) {
-		vector.FillRect(pt.img, float32(px), float32(py), float32(w), float32(cellH), bgc, false)
+		pt.appendQuad(px, py, w, ch, pt.atlas.WhiteRect, bgc)
 	}
 
-	if cell.Content == "" || cell.Content == " " || cell.Attrs.Has(vt.AttrConceal) {
-		return
+	if cell.Content != "" && cell.Content != " " && !cell.Attrs.Has(vt.AttrConceal) {
+		rect := pt.atlas.GlyphRect(cell.Content, cell.Attrs.Has(vt.AttrBold), cell.Attrs.Has(vt.AttrItalic), cell.Width)
+		glyphColor := fg
+		alphaScale := float32(1)
+		if cell.Attrs.Has(vt.AttrFaint) {
+			alphaScale = 0.6
+		}
+		pt.appendQuadAlpha(px, py, w, ch, rect, glyphColor, alphaScale)
 	}
-
-	tile := pt.atlas.GlyphTile(cell.Content, cell.Attrs.Has(vt.AttrBold), cell.Attrs.Has(vt.AttrItalic), cell.Width)
-	opts := &ebiten.DrawImageOptions{}
-	opts.GeoM.Translate(px, py)
-	var cs ebiten.ColorScale
-	cs.ScaleWithColor(fg)
-	if cell.Attrs.Has(vt.AttrFaint) {
-		cs.ScaleAlpha(0.6)
-	}
-	opts.ColorScale = cs
-	pt.img.DrawImage(tile, opts)
 
 	if cell.Attrs.Has(vt.AttrUnderline) {
-		vector.StrokeLine(pt.img, float32(px), float32(py+cellH-1), float32(px+w), float32(py+cellH-1), 1, fg, false)
+		pt.appendQuad(px, py+ch-1, w, 1, pt.atlas.WhiteRect, fg)
 	}
 	if cell.Attrs.Has(vt.AttrStrikethrough) {
-		vector.StrokeLine(pt.img, float32(px), float32(py+cellH/2), float32(px+w), float32(py+cellH/2), 1, fg, false)
+		pt.appendQuad(px, py+ch/2, w, 1, pt.atlas.WhiteRect, fg)
 	}
+}
+
+// appendQuad batches one solid/textured rect into the shared vertex
+// buffer as two triangles, sampling src (either a glyph's rect or the
+// atlas's reserved white patch) from the shared atlas image.
+func (pt *PaneTexture) appendQuad(x, y, w, h float32, src image.Rectangle, clr color.Color) {
+	pt.appendQuadAlpha(x, y, w, h, src, clr, 1)
+}
+
+func (pt *PaneTexture) appendQuadAlpha(x, y, w, h float32, src image.Rectangle, clr color.Color, alphaScale float32) {
+	r, g, b, a := straightAlphaFloats(clr)
+	a *= alphaScale
+
+	sx0, sy0 := float32(src.Min.X), float32(src.Min.Y)
+	sx1, sy1 := float32(src.Max.X), float32(src.Max.Y)
+
+	base := uint16(len(pt.vertices))
+	pt.vertices = append(pt.vertices,
+		ebiten.Vertex{DstX: x, DstY: y, SrcX: sx0, SrcY: sy0, ColorR: r, ColorG: g, ColorB: b, ColorA: a},
+		ebiten.Vertex{DstX: x + w, DstY: y, SrcX: sx1, SrcY: sy0, ColorR: r, ColorG: g, ColorB: b, ColorA: a},
+		ebiten.Vertex{DstX: x, DstY: y + h, SrcX: sx0, SrcY: sy1, ColorR: r, ColorG: g, ColorB: b, ColorA: a},
+		ebiten.Vertex{DstX: x + w, DstY: y + h, SrcX: sx1, SrcY: sy1, ColorR: r, ColorG: g, ColorB: b, ColorA: a},
+	)
+	pt.indices = append(pt.indices,
+		base, base+1, base+2,
+		base+1, base+3, base+2,
+	)
+}
+
+// straightAlphaFloats converts a color.Color (whose RGBA() method
+// always returns alpha-premultiplied components, per the standard
+// image/color contract) into straight-alpha 0..1 floats, which is what
+// ebiten.Vertex color fields expect by default (ColorScaleModeStraightAlpha).
+func straightAlphaFloats(c color.Color) (r, g, b, a float32) {
+	if c == nil {
+		return 0, 0, 0, 0
+	}
+	pr, pg, pb, pa := c.RGBA()
+	if pa == 0 {
+		return 0, 0, 0, 0
+	}
+	a = float32(pa) / 0xffff
+	r = float32(pr) / float32(pa)
+	g = float32(pg) / float32(pa)
+	b = float32(pb) / float32(pa)
+	return
 }
 
 func colorsEqual(a, b color.Color) bool {

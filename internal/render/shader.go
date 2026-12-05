@@ -5,28 +5,60 @@ import (
 	"os"
 
 	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/hajimehoshi/ebiten/v2/vector"
 )
 
-// compositeShaderSrc draws a pane's content texture clipped to a rounded
-// rect, with a border and (when focused) a subtle inward glow near the
-// border — all in one shader pass, matching the spec's "rounded
-// corners, border, glow ... in one pass" (opacity and scale are handled
-// by the caller's ColorScale/GeoM on the same draw call, so the whole
-// composite is still a single draw per pane).
+// Compositing is split into three passes, each sized to exactly what it
+// needs rather than forcing one draw call to serve two masters:
 //
-// The focused border is a two-colour gradient that rotates slowly
-// (Hyprland's "borderangle"): the color at each point on the border is
-// picked by the angle from the pane's center, offset by a
-// client-driven Angle uniform that advances over time. UnfocusedColor
-// and the gradient are blended by FocusAmount, so focus changes
-// crossfade between a plain border and the rotating gradient rather
-// than popping between them.
-//
-// Unfocused panes also recede: Saturation desaturates toward gray and
-// Brightness dims, so the focused pane pops without needing a thicker
-// border.
-const compositeShaderSrc = `
+//  1. shadowShaderSrc: a soft drop shadow, texture-independent, sized to
+//     the pane rect plus shadow margin.
+//  2. frameShaderSrc: background fill + border ring + glow, also
+//     texture-independent, always sized to the pane's CURRENT live W,H.
+//     Because it never touches the content texture, it's never
+//     constrained by the texture's (possibly stale, mid-animation)
+//     pixel size — which is what the previous single-shader design got
+//     wrong: DrawRectShader's (width,height) must exactly equal its
+//     source image's size, so a shader needing to sample the texture
+//     could only ever cover the texture's own bounds, leaving the
+//     border/glow chopped off whenever the pane's animated rect grew
+//     past the old texture size.
+//  3. contentShaderSrc: samples the pane's content texture, sized to
+//     the texture's own bounds (satisfying that same constraint) and
+//     clipped to whichever is smaller of the texture's own size or the
+//     pane's current size, inset by the border width so content never
+//     draws over the border ring drawn in pass 2.
+const shadowShaderSrc = `
+//kage:unit pixels
+package main
+
+var Origin vec2   // the pane's own top-left (not this draw call's, which is padded by Margin)
+var PaneSize vec2 // the pane's own W,H
+var Radius float
+var Margin float // how far the shadow extends past the pane's edge, and its falloff distance
+var ShadowColor vec4
+
+func roundedBoxSDF(p vec2, b vec2, r float) float {
+	q := abs(p) - b + vec2(r, r)
+	return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0, 0))) - r
+}
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	local := dstPos.xy - Origin
+	d := roundedBoxSDF(local-PaneSize*0.5, PaneSize*0.5, Radius)
+	// d <= 0 inside the pane's own rect (normally covered by the frame
+	// pass drawn on top anyway); fades from solid at the pane's edge
+	// (d=0) to transparent at d=Margin, approximating a blur without
+	// one.
+	alpha := 1.0 - smoothstep(0.0, Margin, d)
+	return ShadowColor * alpha
+}
+`
+
+// frameShaderSrc draws the pane's background, its border (a two-colour
+// gradient that rotates slowly when focused — Hyprland's "borderangle"
+// — crossfaded with the plain unfocused color), and a glow near the
+// border when focused. Always sized to the pane's live rect.
+const frameShaderSrc = `
 //kage:unit pixels
 package main
 
@@ -34,18 +66,14 @@ var Origin vec2
 var Size vec2
 var Radius float
 var BorderWidth float
+var BackgroundColor vec4
 var UnfocusedColor vec4
 var GradientColorA vec4
 var GradientColorB vec4
 var Angle float
 var FocusAmount float
 var GlowStrength float
-var Brightness float
-var Saturation float
 
-// roundedBoxSDF is the standard signed-distance field for a centered
-// rounded box (Inigo Quilez's formulation): negative inside, 0 on the
-// edge, positive outside.
 func roundedBoxSDF(p vec2, b vec2, r float) float {
 	q := abs(p) - b + vec2(r, r)
 	return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0, 0))) - r
@@ -63,27 +91,88 @@ func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
 	local := dstPos.xy - Origin
 	d := roundedBoxSDF(local-Size*0.5, Size*0.5, Radius)
 
-	edgeAlpha := 1.0 - smoothstep(-1.5, 0.5, d)
-
-	base := imageSrc0At(srcPos) * color
-	gray := dot(base.rgb, vec3(0.299, 0.587, 0.114))
-	base.rgb = mix(vec3(gray, gray, gray), base.rgb, Saturation)
-	base.rgb *= Brightness
+	edgeAlpha := 1.0 - smoothstep(-1.0, 0.0, d)
 
 	borderColor := borderColorAt(local)
-	borderBand := smoothstep(-BorderWidth-1.0, -BorderWidth+1.0, d) * step(0.0, BorderWidth)
-	result := mix(base, borderColor, borderBand)
+	// Band width is proportional to BorderWidth (clamped) rather than a
+	// fixed 2px, so a 1px border reads crisp instead of blurry.
+	soft := clamp(BorderWidth*0.5, 0.4, 1.0)
+	borderBand := smoothstep(-BorderWidth-soft, -BorderWidth+soft, d) * step(0.0, BorderWidth)
+
+	result := BackgroundColor
+	result = mix(result, borderColor, borderBand)
 
 	glowBand := (1.0 - clamp(-d/8.0, 0.0, 1.0)) * GlowStrength
-	result.rgb += borderColor.rgb * glowBand * 0.35
+	// mix (not +=) keeps this a safe premultiplied-alpha color: it can
+	// never exceed either input, unlike an unclamped additive blend.
+	result.rgb = mix(result.rgb, borderColor.rgb, glowBand*0.5)
 
 	result *= edgeAlpha
 	return result
 }
 `
 
-func NewCompositeShader() (*ebiten.Shader, error) {
-	return ebiten.NewShader([]byte(compositeShaderSrc))
+// contentShaderSrc draws the pane's content texture, clipped to
+// whichever is smaller of the texture's own bounds or the pane's
+// current rect (inset by the border width so content never overlaps
+// the border ring drawn by frameShaderSrc), anchored top-left — "never
+// stretched" per spec.
+const contentShaderSrc = `
+//kage:unit pixels
+package main
+
+var Origin vec2
+var ClipSize vec2
+var Radius float
+var Brightness float
+var Saturation float
+
+func roundedBoxSDF(p vec2, b vec2, r float) float {
+	q := abs(p) - b + vec2(r, r)
+	return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0, 0))) - r
+}
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	local := dstPos.xy - Origin
+	d := roundedBoxSDF(local-ClipSize*0.5, ClipSize*0.5, Radius)
+	edgeAlpha := 1.0 - smoothstep(-1.0, 0.0, d)
+
+	base := imageSrc0At(srcPos) * color
+	gray := dot(base.rgb, vec3(0.299, 0.587, 0.114))
+	base.rgb = mix(vec3(gray, gray, gray), base.rgb, Saturation)
+	base.rgb *= Brightness
+
+	base *= edgeAlpha
+	return base
+}
+`
+
+func NewShadowShader() (*ebiten.Shader, error)  { return ebiten.NewShader([]byte(shadowShaderSrc)) }
+func NewFrameShader() (*ebiten.Shader, error)   { return ebiten.NewShader([]byte(frameShaderSrc)) }
+func NewContentShader() (*ebiten.Shader, error) { return ebiten.NewShader([]byte(contentShaderSrc)) }
+
+// Shaders bundles the three compositor passes, compiled once at
+// startup and reused for every pane every frame.
+type Shaders struct {
+	Shadow  *ebiten.Shader
+	Frame   *ebiten.Shader
+	Content *ebiten.Shader
+}
+
+func NewShaders() (*Shaders, error) {
+	shadow, err := NewShadowShader()
+	if err != nil {
+		return nil, err
+	}
+	frame, err := NewFrameShader()
+	if err != nil {
+		return nil, err
+	}
+	content, err := NewContentShader()
+	if err != nil {
+		return nil, err
+	}
+	return &Shaders{Shadow: shadow, Frame: frame, Content: content}, nil
 }
 
 // PaneDraw is everything the compositor needs to draw one pane's
@@ -91,21 +180,18 @@ func NewCompositeShader() (*ebiten.Shader, error) {
 // smaller or larger than W,H: during an animation, the spec calls for
 // keeping the terminal at its old cols x rows and drawing that texture
 // "anchored top-left and clipped, never stretched. Fill any extra area
-// with the pane's background colour" — so Texture is drawn at its own
-// native pixel size, clipped to the rounded W x H rect by the shader,
-// with BackgroundColor filled underneath for any area the texture
-// doesn't cover.
+// with the pane's background colour."
 type PaneDraw struct {
 	Texture         *ebiten.Image
 	X, Y, W, H      float64
 	CornerRadius    float64
 	BorderWidth     float64
+	BackgroundColor color.Color
 	UnfocusedColor  [4]float32
 	GradientColorA  [4]float32
 	GradientColorB  [4]float32
 	Angle           float64 // radians; the border gradient's current rotation
 	FocusAmount     float64 // 0 unfocused .. 1 focused, crossfades plain border -> gradient
-	BackgroundColor color.Color
 	GlowStrength    float64 // 0 unfocused, >0 while focused (plus any focus-pulse flare)
 	Brightness      float64 // 0.9 dim for unfocused, 1.0 for focused
 	Saturation      float64 // 0..1, 1 = full color, 0 = grayscale (unfocused panes recede)
@@ -118,74 +204,118 @@ type PaneDraw struct {
 	ShadowOffsetY float64
 }
 
-// DebugSkipShader bypasses the Kage compositor entirely and blits the
-// raw pane texture with a plain DrawImage, for isolating whether a
-// rendering bug is in the content texture itself or in the shader.
+// DebugSkipShader bypasses the Kage content shader and blits the raw
+// pane texture with a plain DrawImage, for isolating whether a
+// rendering bug is in the content texture itself or in the shader. The
+// background/border/shadow passes still run normally.
 var DebugSkipShader = os.Getenv("BLOO_SKIP_SHADER") != ""
 
-func DrawPane(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw) {
+func DrawPane(dst *ebiten.Image, shaders *Shaders, p PaneDraw) {
+	alpha := float32(p.Opacity)
+
 	if p.ShadowRadius > 0 && p.ShadowColor != nil {
-		drawDropShadow(dst, p.X, p.Y, p.W, p.H, p.CornerRadius, p.ShadowColor, p.ShadowRadius, p.ShadowOffsetY, p.Opacity)
+		drawShadowPass(dst, shaders.Shadow, p, alpha)
 	}
-	if p.BackgroundColor != nil {
-		fillRoundedRect(dst, p.X, p.Y, p.W, p.H, p.CornerRadius, p.BackgroundColor, p.Opacity)
+
+	drawFramePass(dst, shaders.Frame, p, alpha)
+
+	bounds := p.Texture.Bounds()
+	tw, th := float64(bounds.Dx()), float64(bounds.Dy())
+	clipW, clipH := min(tw, p.W), min(th, p.H)
+	// Inset the content's clip by the border width so it never draws
+	// over the border ring painted in the frame pass.
+	inset := p.BorderWidth
+	if inset*2 >= clipW || inset*2 >= clipH {
+		inset = 0
 	}
+	clipW -= 2 * inset
+	clipH -= 2 * inset
 
 	if DebugSkipShader {
 		opts := &ebiten.DrawImageOptions{}
 		opts.GeoM.Translate(p.X, p.Y)
-		opts.ColorScale.ScaleAlpha(float32(p.Opacity))
+		opts.ColorScale.ScaleAlpha(alpha)
 		dst.DrawImage(p.Texture, opts)
 		return
 	}
 
-	bounds := p.Texture.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	opts := &ebiten.DrawRectShaderOptions{}
 	opts.GeoM.Translate(p.X, p.Y)
-	opts.ColorScale.ScaleAlpha(float32(p.Opacity))
+	opts.ColorScale.ScaleAlpha(alpha)
 	opts.Images[0] = p.Texture
 	opts.Uniforms = map[string]any{
-		"Origin":         [2]float32{float32(p.X), float32(p.Y)},
-		"Size":           [2]float32{float32(p.W), float32(p.H)},
-		"Radius":         float32(p.CornerRadius),
-		"BorderWidth":    float32(p.BorderWidth),
-		"UnfocusedColor": p.UnfocusedColor,
-		"GradientColorA": p.GradientColorA,
-		"GradientColorB": p.GradientColorB,
-		"Angle":          float32(p.Angle),
-		"FocusAmount":    float32(p.FocusAmount),
-		"GlowStrength":   float32(p.GlowStrength),
-		"Brightness":     float32(p.Brightness),
-		"Saturation":     float32(p.Saturation),
+		"Origin":     [2]float32{float32(p.X + inset), float32(p.Y + inset)},
+		"ClipSize":   [2]float32{float32(clipW), float32(clipH)},
+		"Radius":     float32(max(p.CornerRadius-inset, 0)),
+		"Brightness": float32(p.Brightness),
+		"Saturation": float32(p.Saturation),
+	}
+	dst.DrawRectShader(w, h, shaders.Content, opts)
+}
+
+func drawFramePass(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, alpha float32) {
+	w, h := int(p.W), int(p.H)
+	if w < 1 || h < 1 {
+		return
+	}
+	var bg [4]float32
+	if p.BackgroundColor != nil {
+		bg = colorToFloats(p.BackgroundColor)
+	}
+	opts := &ebiten.DrawRectShaderOptions{}
+	opts.GeoM.Translate(p.X, p.Y)
+	opts.ColorScale.ScaleAlpha(alpha)
+	opts.Uniforms = map[string]any{
+		"Origin":          [2]float32{float32(p.X), float32(p.Y)},
+		"Size":            [2]float32{float32(p.W), float32(p.H)},
+		"Radius":          float32(p.CornerRadius),
+		"BorderWidth":     float32(p.BorderWidth),
+		"BackgroundColor": bg,
+		"UnfocusedColor":  p.UnfocusedColor,
+		"GradientColorA":  p.GradientColorA,
+		"GradientColorB":  p.GradientColorB,
+		"Angle":           float32(p.Angle),
+		"FocusAmount":     float32(p.FocusAmount),
+		"GlowStrength":    float32(p.GlowStrength),
 	}
 	dst.DrawRectShader(w, h, shader, opts)
 }
 
-func fillRoundedRect(dst *ebiten.Image, x, y, w, h, radius float64, clr color.Color, opacity float64) {
-	var cs ebiten.ColorScale
-	cs.ScaleWithColor(clr)
-	cs.ScaleAlpha(float32(opacity))
-	path := RoundedRectPath(float32(x), float32(y), float32(w), float32(h), float32(radius))
-	vector.FillPath(dst, path, &vector.FillOptions{}, &vector.DrawPathOptions{AntiAlias: true, ColorScale: cs})
+func drawShadowPass(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, alpha float32) {
+	margin := p.ShadowRadius
+	w, h := int(p.W+2*margin), int(p.H+2*margin+p.ShadowOffsetY)
+	if w < 1 || h < 1 {
+		return
+	}
+	// The draw rect is padded by Margin on all sides so the shadow has
+	// room to extend past the pane's own edge, but Origin/PaneSize are
+	// absolute screen coordinates describing the pane's own rect
+	// (offset down by ShadowOffsetY so the shadow sits under the pane),
+	// exactly like the frame/content passes — dstPos in the shader is
+	// always the true absolute screen position, regardless of where
+	// this draw call's own padded quad starts.
+	x, y := p.X-margin, p.Y-margin
+	opts := &ebiten.DrawRectShaderOptions{}
+	opts.GeoM.Translate(x, y)
+	opts.ColorScale.ScaleAlpha(alpha)
+	opts.Uniforms = map[string]any{
+		"Origin":      [2]float32{float32(p.X), float32(p.Y + p.ShadowOffsetY)},
+		"PaneSize":    [2]float32{float32(p.W), float32(p.H)},
+		"Radius":      float32(p.CornerRadius),
+		"Margin":      float32(margin),
+		"ShadowColor": colorToFloatsAlpha(p.ShadowColor, 0.9),
+	}
+	dst.DrawRectShader(w, h, shader, opts)
 }
 
-// drawDropShadow fakes a soft blur by layering several progressively
-// larger, fainter rounded-rect fills — a standard trick where a true
-// Gaussian blur isn't readily available, and cheap enough to redraw
-// every frame for every pane.
-func drawDropShadow(dst *ebiten.Image, x, y, w, h, radius float64, shadowColor color.Color, blurRadius, offsetY, opacity float64) {
-	const layers = 6
-	sy := y + offsetY
-	for i := layers; i >= 1; i-- {
-		t := float64(i) / float64(layers)
-		spread := blurRadius * t
-		// Falloff tuned so the shadow is soft at the edge and doesn't
-		// over-darken near the pane (layers overlap additively).
-		alpha := opacity * (1 - t) * (1 - t) * 0.9
-		if alpha <= 0.002 {
-			continue
-		}
-		fillRoundedRect(dst, x-spread, sy-spread, w+2*spread, h+2*spread, radius+spread, shadowColor, alpha)
-	}
+func colorToFloats(c color.Color) [4]float32 {
+	r, g, b, a := c.RGBA()
+	return [4]float32{float32(r) / 0xffff, float32(g) / 0xffff, float32(b) / 0xffff, float32(a) / 0xffff}
+}
+
+func colorToFloatsAlpha(c color.Color, alphaScale float64) [4]float32 {
+	f := colorToFloats(c)
+	f[3] *= float32(alphaScale)
+	return f
 }

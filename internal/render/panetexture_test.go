@@ -1,6 +1,7 @@
 package render
 
 import (
+	"image"
 	"image/color"
 	"testing"
 
@@ -53,33 +54,31 @@ func TestPaneTextureResize(t *testing.T) {
 	}
 }
 
-func TestGlyphTileCaching(t *testing.T) {
+func TestGlyphRectCaching(t *testing.T) {
 	atlas, err := NewAtlas(13, 1.2)
 	if err != nil {
 		t.Fatalf("NewAtlas: %v", err)
 	}
-	t1 := atlas.GlyphTile("a", false, false, 1)
-	t2 := atlas.GlyphTile("a", false, false, 1)
-	if t1 != t2 {
-		t.Fatal("expected identical glyph requests to return the cached tile")
+	r1 := atlas.GlyphRect("a", false, false, 1)
+	r2 := atlas.GlyphRect("a", false, false, 1)
+	if r1 != r2 {
+		t.Fatal("expected identical glyph requests to return the same cached rect")
 	}
-	t3 := atlas.GlyphTile("a", true, false, 1)
-	if t1 == t3 {
-		t.Fatal("expected bold variant to be a different cached tile")
+	r3 := atlas.GlyphRect("a", true, false, 1)
+	if r1 == r3 {
+		t.Fatal("expected bold variant to occupy a different atlas rect")
 	}
 }
 
-func TestWideGlyphTileIsWider(t *testing.T) {
+func TestWideGlyphRectIsWider(t *testing.T) {
 	atlas, err := NewAtlas(13, 1.2)
 	if err != nil {
 		t.Fatalf("NewAtlas: %v", err)
 	}
-	narrow := atlas.GlyphTile("a", false, false, 1)
-	wide := atlas.GlyphTile("日", false, false, 2)
-	nb := narrow.Bounds()
-	wb := wide.Bounds()
-	if wb.Dx() <= nb.Dx() {
-		t.Fatalf("wide tile width %d should exceed narrow tile width %d", wb.Dx(), nb.Dx())
+	narrow := atlas.GlyphRect("a", false, false, 1)
+	wide := atlas.GlyphRect("日", false, false, 2)
+	if wide.Dx() <= narrow.Dx() {
+		t.Fatalf("wide glyph rect width %d should exceed narrow rect width %d", wide.Dx(), narrow.Dx())
 	}
 }
 
@@ -91,8 +90,41 @@ func TestNerdFontGlyphDoesNotPanic(t *testing.T) {
 	// U+E0B0 is the Powerline right-pointing separator triangle, a
 	// common Starship prompt glyph that plain JetBrains Mono doesn't
 	// cover; this exercises the Nerd Font MultiFace fallback.
-	tile := atlas.GlyphTile("", false, false, 1)
-	if tile == nil {
-		t.Fatal("GlyphTile returned nil for Powerline glyph")
+	rect := atlas.GlyphRect("", false, false, 1)
+	if rect.Empty() {
+		t.Fatal("GlyphRect returned an empty rect for the Powerline glyph")
 	}
+}
+
+func TestGlyphRectsDoNotOverlap(t *testing.T) {
+	atlas, err := NewAtlas(13, 1.2)
+	if err != nil {
+		t.Fatalf("NewAtlas: %v", err)
+	}
+	seen := []struct {
+		ch   string
+		rect image.Rectangle
+	}{}
+	for _, ch := range []string{"a", "b", "W", "@", "~", "日", ""} {
+		r := atlas.GlyphRect(ch, false, false, runeCellWidth(ch))
+		for _, s := range seen {
+			if r.Overlaps(s.rect) {
+				t.Fatalf("glyph %q's rect %v overlaps %q's rect %v", ch, r, s.ch, s.rect)
+			}
+		}
+		seen = append(seen, struct {
+			ch   string
+			rect image.Rectangle
+		}{ch, r})
+	}
+	if atlas.WhiteRect.Overlaps(seen[0].rect) {
+		t.Fatal("white patch overlaps a glyph rect")
+	}
+}
+
+func runeCellWidth(s string) int {
+	if s == "日" {
+		return 2
+	}
+	return 1
 }

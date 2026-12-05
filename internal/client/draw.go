@@ -66,7 +66,7 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 		// back to 0 — see setFocus).
 		glow := focus*0.6 + p.PulseGlow.Value()*0.8
 
-		render.DrawPane(screen, c.shader, render.PaneDraw{
+		render.DrawPane(screen, c.shaders, render.PaneDraw{
 			Texture:         p.Texture.Image(),
 			X:               p.X.Value() + xOffset,
 			Y:               p.Y.Value(),

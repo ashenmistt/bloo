@@ -2,6 +2,8 @@ package render
 
 import (
 	"fmt"
+	"image"
+	"image/color"
 	"os"
 	"path/filepath"
 
@@ -150,11 +152,29 @@ type glyphKey struct {
 	italic  bool
 }
 
-// Atlas rasterizes each (glyph, style) combination once into a small
-// alpha-mask *ebiten.Image tile, cached and reused across every cell and
-// every frame that uses it. Cells tint the cached tile with their own
-// foreground color at draw time via ColorScale, rather than baking
-// color into the cache.
+// atlasSize is the shared packed-atlas texture's side length. At typical
+// terminal font sizes a glyph tile is roughly 10x20px, so a 2048x2048
+// atlas holds on the order of 20,000 (glyph, style) combinations —
+// far more than any realistic session's distinct character set — without
+// ever needing to grow or evict.
+const atlasSize = 2048
+
+// whitePatchSize is a small solid-white square reserved at the atlas
+// origin, sampled by every solid-color quad (cell backgrounds, cursor,
+// underline/strikethrough) so those can batch into the exact same
+// DrawTriangles call as glyphs, against the exact same source image.
+const whitePatchSize = 4
+
+// Atlas is a single shared, packed glyph texture: every (glyph, style)
+// combination is rasterized once into its own sub-rect of one big
+// *ebiten.Image (via a simple shelf packer), rather than living in its
+// own small image. This is what lets PaneTexture batch an entire pane's
+// redraw — every cell's background and glyph — into one DrawTriangles
+// call instead of thousands of individual DrawImage calls, matching
+// both the spec's own stated design ("one DrawTriangles call per pane")
+// and the batched-instance approach real terminal renderers (Ghostty,
+// Alacritty) use for the same reason: thousands of tiny draw calls per
+// frame is what makes naive terminal rendering slow.
 type Atlas struct {
 	fonts          *fontSet
 	fauxBoldItalic bool // true if we had to fake bold/italic (Menlo fallback)
@@ -171,7 +191,17 @@ type Atlas struct {
 	// e.g. Starship's Powerline/devicon prompt segments.
 	faces [2][2]text.Face
 
-	tiles map[glyphKey]*ebiten.Image
+	image *ebiten.Image // the shared packed atlas
+	rects map[glyphKey]image.Rectangle
+
+	// shelf packer cursor: glyphs are packed left-to-right, wrapping to
+	// a new shelf (row) when a row is full. Glyph tiles are all roughly
+	// the same height (one cell), so this wastes very little space.
+	packX, packY, packShelfH int
+
+	// WhiteRect is the reserved solid-white sub-rect every non-glyph
+	// quad samples.
+	WhiteRect image.Rectangle
 }
 
 // NewAtlas creates a glyph atlas at the given font size. lineHeight
@@ -200,6 +230,10 @@ func NewAtlas(size, lineHeight float64) (*Atlas, error) {
 	}
 	cellH := naturalH * lineHeight
 
+	atlasImg := ebiten.NewImage(atlasSize, atlasSize)
+	whiteRect := image.Rect(0, 0, whitePatchSize, whitePatchSize)
+	atlasImg.SubImage(whiteRect).(*ebiten.Image).Fill(color.White)
+
 	a := &Atlas{
 		fonts:          fonts,
 		fauxBoldItalic: !hasReal,
@@ -207,7 +241,10 @@ func NewAtlas(size, lineHeight float64) (*Atlas, error) {
 		cellW:          cellW,
 		cellH:          cellH,
 		topInset:       (cellH - naturalH) / 2,
-		tiles:          make(map[glyphKey]*ebiten.Image),
+		image:          atlasImg,
+		rects:          make(map[glyphKey]image.Rectangle),
+		packX:          whitePatchSize, // start packing glyphs right after the white patch
+		WhiteRect:      whiteRect,
 	}
 
 	primarySrc := func(bold, italic bool) *text.GoTextFaceSource {
@@ -265,19 +302,26 @@ func boolIdx(b bool) int {
 
 func (a *Atlas) CellSize() (w, h float64) { return a.cellW, a.cellH }
 
-// GlyphTile returns the cached white-alpha tile for content (one
-// grapheme cluster) in the given style, rasterizing it on first use.
-// width is in cells (1 or 2, for wide CJK/emoji glyphs).
-func (a *Atlas) GlyphTile(content string, bold, italic bool, width int) *ebiten.Image {
+// Image is the single shared packed atlas texture every glyph (and the
+// reserved white patch) lives in — the one source image every quad in
+// a pane's batched DrawTriangles call samples from.
+func (a *Atlas) Image() *ebiten.Image { return a.image }
+
+// GlyphRect returns the atlas sub-rect for content (one grapheme
+// cluster) in the given style, rasterizing it into the shared atlas on
+// first use. width is in cells (1 or 2, for wide CJK/emoji glyphs).
+func (a *Atlas) GlyphRect(content string, bold, italic bool, width int) image.Rectangle {
 	key := glyphKey{content: content, bold: bold, italic: italic}
-	if tile, ok := a.tiles[key]; ok {
-		return tile
+	if r, ok := a.rects[key]; ok {
+		return r
 	}
 
-	face := a.faceFor(bold, italic)
 	w := int(a.cellW)*max(width, 1) + 1
 	h := int(a.cellH) + 1
-	tile := ebiten.NewImage(w, h)
+	rect := a.allocate(w, h)
+	sub := a.image.SubImage(rect).(*ebiten.Image)
+
+	face := a.faceFor(bold, italic)
 
 	// text.Draw already top-aligns the rendering region at (0,0) by
 	// default (LayoutOptions' zero value is AlignStart/AlignStart) —
@@ -285,27 +329,49 @@ func (a *Atlas) GlyphTile(content string, bold, italic bool, width int) *ebiten.
 	// +ascent translate on top of that (as this code used to) pushes
 	// every glyph down by a full ascent, off the bottom of this tiny
 	// tile, leaving only a sliver of each character visible.
+	// A SubImage keeps the original image's absolute coordinate space
+	// (it's a clipped view, not a coordinate-remapped copy — the same
+	// as Go's standard image.SubImage convention), so drawing into it
+	// still uses atlas-absolute coordinates: rect.Min plus the usual
+	// top-inset/skew offsets.
+	ox, oy := float64(rect.Min.X), float64(rect.Min.Y)
 	opts := &text.DrawOptions{}
 	if a.fauxBoldItalic && italic {
 		// Fake italic: shear the glyph. (Real italic faces are used
 		// whenever JetBrains Mono is installed, see findFontSet.)
 		opts.GeoM.Skew(-0.2, 0)
-		opts.GeoM.Translate(a.cellH*0.2, a.topInset)
+		opts.GeoM.Translate(ox+a.cellH*0.2, oy+a.topInset)
 	} else {
-		opts.GeoM.Translate(0, a.topInset)
+		opts.GeoM.Translate(ox, oy+a.topInset)
 	}
 	opts.ColorScale.Scale(1, 1, 1, 1)
-	text.Draw(tile, content, face, opts)
+	text.Draw(sub, content, face, opts)
 	if a.fauxBoldItalic && bold {
 		// Fake bold: draw a second pass offset by half a pixel.
 		opts2 := &text.DrawOptions{}
-		opts2.GeoM.Translate(0.6, a.topInset)
+		opts2.GeoM.Translate(ox+0.6, oy+a.topInset)
 		opts2.ColorScale.Scale(1, 1, 1, 1)
-		text.Draw(tile, content, face, opts2)
+		text.Draw(sub, content, face, opts2)
 	}
 
-	a.tiles[key] = tile
-	return tile
+	a.rects[key] = rect
+	return rect
+}
+
+// allocate reserves a w x h sub-rect via a simple shelf packer: glyphs
+// are packed left-to-right, wrapping to a new shelf when a row fills.
+func (a *Atlas) allocate(w, h int) image.Rectangle {
+	if a.packX+w > atlasSize {
+		a.packX = 0
+		a.packY += a.packShelfH
+		a.packShelfH = 0
+	}
+	r := image.Rect(a.packX, a.packY, a.packX+w, a.packY+h)
+	a.packX += w
+	if h > a.packShelfH {
+		a.packShelfH = h
+	}
+	return r
 }
 
 func (a *Atlas) faceFor(bold, italic bool) text.Face {

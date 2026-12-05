@@ -54,8 +54,8 @@ type Client struct {
 	cfg  *config.Config
 	conn *ServerConn
 
-	atlas  *render.Atlas
-	shader *ebiten.Shader
+	atlas   *render.Atlas
+	shaders *render.Shaders
 
 	panes      map[uint32]*Pane
 	closing    map[uint32]bool
@@ -96,13 +96,13 @@ func New(cfg *config.Config, socketPath, sessionName string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	shader, err := render.NewCompositeShader()
+	shaders, err := render.NewShaders()
 	if err != nil {
 		return nil, err
 	}
 
 	c := &Client{
-		cfg: cfg, atlas: atlas, shader: shader,
+		cfg: cfg, atlas: atlas, shaders: shaders,
 		panes: make(map[uint32]*Pane), closing: make(map[uint32]bool),
 		workspaces: make(map[int]*layout.Node), zoomed: make(map[int]uint32),
 		lastFocus:        make(map[int]uint32),
