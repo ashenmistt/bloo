@@ -32,7 +32,7 @@ func newDrawClient(t *testing.T, w, h, scale float64) *Client {
 	}
 	return &Client{
 		cfg: cfg, atlas: atlas, shaders: shaders, scale: scale, winW: w, winH: h,
-		panes: map[uint32]*Pane{}, closing: map[uint32]bool{}, currentWorkspace: 1,
+		panes: map[uint32]*Pane{}, currentWorkspace: 1,
 	}
 }
 
@@ -103,7 +103,7 @@ func TestPaintOrder(t *testing.T) {
 	for id := uint32(1); id <= 4; id++ {
 		c.addTestPane(t, id, 1, 50, 50, 300, 200, "")
 	}
-	c.closing[4] = true
+	c.panes[4].closing = true
 	c.panes[1].Scale = anim.NewBezier(0.9, anim.Snappy, 1)
 	c.panes[1].Scale.SetTarget(1)
 	panes := c.appendWorkspacePanes(nil, 1, 0)
@@ -124,8 +124,7 @@ func TestTransitionShadows(t *testing.T) {
 	c := newDrawClient(t, 400, 300, 1)
 	c.addTestPane(t, 1, 1, 4, 50, 392, 200, "")
 	c.addTestPane(t, 2, 2, 4, 50, 392, 200, "")
-	prog := anim.NewBezier(0.5, anim.Linear, 1)
-	c.transition = &wsTransition{from: 1, to: 2, progress: prog, direction: 1}
+	c.transition = &wsTransition{from: 1, to: 2, progress: 0.5, direction: 1}
 	img := c.drawPixels()
 	want := c.background(0.62)
 	for _, x := range []int{20, 193, 206, 380} {
@@ -172,7 +171,7 @@ func TestScene(t *testing.T) {
 	closing := c.addTestPane(t, 3, 1, 906, 566, 870, 530, sceneShell)
 	closing.Opacity.Jump(0.5)
 	closing.Scale.Jump(0.93)
-	c.closing[3] = true
+	closing.closing = true
 	img := c.drawPixels()
 
 	for name, wallpaper := range map[string]func(x, y float64) [3]float64{

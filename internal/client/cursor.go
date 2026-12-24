@@ -30,22 +30,6 @@ func newPaneTransform(p *Pane, xOffset float64) paneTransform {
 	return paneTransform{origin: point{x, y}, scale: scale}
 }
 
-// workspaceOffset is how far the running workspace slide displaces ws.
-// It must agree with drawTransition.
-func (c *Client) workspaceOffset(ws int) float64 {
-	t := c.transition
-	if t == nil {
-		return 0
-	}
-	switch ws {
-	case t.from:
-		return t.progress.Value() * c.winW * t.direction
-	case t.to:
-		return -(1 - t.progress.Value()) * c.winW * t.direction
-	}
-	return 0
-}
-
 // cursorShape returns the cursor's cell, style and rectangle in pane-local
 // pixels. A cursor on either half of a wide glyph covers all of it.
 func (c *Client) cursorShape(p *Pane) (cell vt.Cell, style vt.CursorStyle, r rectangle) {

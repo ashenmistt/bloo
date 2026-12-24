@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"bloo/internal/proto"
@@ -29,13 +30,15 @@ type ServerConn struct {
 	OnOutput      func(paneID uint32, data []byte)
 	OnPaneCreated func(id uint32)
 	OnPaneExited  func(paneID uint32, exitCode int)
+	OnDisconnect  func() // the server went away; not called after Close
 
-	done chan struct{}
+	closed atomic.Bool
+	done   chan struct{}
 }
 
 // Connect dials socketPath, starting blood first if nothing is
 // listening there yet (per spec: "Started automatically by the client
-// if it isn't running").
+// if it isn't running"). Set the On* callbacks, then call Start.
 func Connect(socketPath, clientName, sessionName string) (*ServerConn, error) {
 	conn, err := dialWithAutoStart(socketPath)
 	if err != nil {
@@ -54,9 +57,11 @@ func Connect(socketPath, clientName, sessionName string) (*ServerConn, error) {
 		return nil, err
 	}
 
-	go sc.readLoop()
 	return sc, nil
 }
+
+// Start begins dispatching incoming frames to the callbacks.
+func (sc *ServerConn) Start() { go sc.readLoop() }
 
 func dialWithAutoStart(socketPath string) (net.Conn, error) {
 	if conn, err := net.Dial("unix", socketPath); err == nil {
@@ -68,13 +73,13 @@ func dialWithAutoStart(socketPath string) (net.Conn, error) {
 	}
 
 	var lastErr error
-	for range 50 {
+	for range 500 {
 		conn, err := net.Dial("unix", socketPath)
 		if err == nil {
 			return conn, nil
 		}
 		lastErr = err
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	return nil, lastErr
 }
@@ -90,11 +95,20 @@ func startDaemon(socketPath string) error {
 	cmd := exec.Command(bloodPath, "-socket", socketPath)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait() // blood exits with its last pane; don't leave a zombie
+	return nil
 }
 
 func (sc *ServerConn) readLoop() {
-	defer close(sc.done)
+	defer func() {
+		close(sc.done)
+		if sc.OnDisconnect != nil && !sc.closed.Load() {
+			sc.OnDisconnect()
+		}
+	}()
 	for {
 		typ, payload, err := sc.fr.ReadFrame()
 		if err != nil {
@@ -171,5 +185,6 @@ func (sc *ServerConn) Detach() error {
 }
 
 func (sc *ServerConn) Close() error {
+	sc.closed.Store(true)
 	return sc.conn.Close()
 }

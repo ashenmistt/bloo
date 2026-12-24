@@ -40,14 +40,8 @@ func (c *Client) Draw(screen *ebiten.Image) (renderTime time.Duration) {
 
 func (c *Client) drawTransition(screen *ebiten.Image) {
 	t := c.transition
-	prog := t.progress.Value()
-	// Incoming (to) slides in from the direction side; outgoing (from)
-	// slides out the opposite way, both proportional to progress.
-	outOffset := prog * c.winW * t.direction
-	inOffset := (1 - prog) * c.winW * t.direction
-
-	panes := c.appendWorkspacePanes(nil, t.from, outOffset)
-	panes = c.appendWorkspacePanes(panes, t.to, -inOffset)
+	panes := c.appendWorkspacePanes(nil, t.from, c.workspaceOffset(t.from))
+	panes = c.appendWorkspacePanes(panes, t.to, c.workspaceOffset(t.to))
 	c.drawPanes(screen, panes)
 }
 
@@ -62,19 +56,19 @@ type placedPane struct {
 const (
 	layerClosing = iota
 	layerNormal
-	layerOpening
+	layerRaised // opening or zooming
 )
 
 func (c *Client) appendWorkspacePanes(dst []placedPane, ws int, xOffset float64) []placedPane {
-	for id, p := range c.panes {
+	for _, p := range c.panes {
 		if p.Workspace != ws {
 			continue
 		}
 		layer := layerNormal
-		if c.closing[id] {
+		if p.closing || p.departing {
 			layer = layerClosing
-		} else if !p.Scale.Done() {
-			layer = layerOpening
+		} else if p.raised || !p.Scale.Done() {
+			layer = layerRaised
 		}
 		dst = append(dst, placedPane{Pane: p, xOffset: xOffset, layer: layer})
 	}

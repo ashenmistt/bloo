@@ -49,7 +49,7 @@ type PaneTexture struct {
 
 // NewPaneTexture's last parameter is unused: background opacity is the
 // compositor's job, see PaneDraw.BackgroundOpacity.
-func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color, padding, lineThickness, _ float64) *PaneTexture {
+func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color, padding, lineThickness float64) *PaneTexture {
 	// Whole pixels, or every glyph would be resampled off-grid.
 	padding = max(math.Round(padding), 0)
 	if lineThickness < 1 {

@@ -32,3 +32,10 @@ func hexByte(s string) uint8 {
 	}
 	return uint8(v)
 }
+
+func parsePalette(hex [16]string) (ansi [16]color.Color) {
+	for i, h := range hex {
+		ansi[i] = parseHexColor(h)
+	}
+	return ansi
+}

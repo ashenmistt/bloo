@@ -2,27 +2,35 @@ package client
 
 import "bloo/internal/input"
 
-// PaneAt hit-tests the current workspace's panes (not the zoomed-out
-// ones, if any pane is zoomed) at screen pixel (x,y).
-func (c *Client) PaneAt(x, y float64) (uint32, bool) {
-	ws := c.currentWorkspace
-	if zoomedID, ok := c.zoomed[ws]; ok {
-		return zoomedID, true
-	}
-	for id, p := range c.panesInWorkspace(ws) {
+// PaneAt hit-tests the current workspace's panes at screen pixel (x,y).
+// Closing panes and those behind a zoomed one can't be hit. While panes
+// overlap mid-animation the one on top wins: the focused one, then the
+// newest.
+func (c *Client) PaneAt(x, y float64) (id uint32, ok bool) {
+	for _, p := range c.panesInWorkspace(c.currentWorkspace) {
 		px, py, pw, ph := p.X.Value(), p.Y.Value(), p.W.Value(), p.H.Value()
-		if x >= px && x < px+pw && y >= py && y < py+ph {
-			return id, true
+		if p.closing || p.departing || c.hiddenByZoom(p) ||
+			x < px || x >= px+pw || y < py || y >= py+ph {
+			continue
 		}
+		if p.ID == c.focused {
+			return p.ID, true
+		}
+		id, ok = max(id, p.ID), true
 	}
-	return 0, false
+	return id, ok
 }
 
 // FocusAt focuses whichever pane is under (x,y), if any. Used for
-// click-to-focus.
+// click-to-focus. cmd/bloo polls the mouse before Update, so the change
+// itself waits for Update to have advanced the clock.
 func (c *Client) FocusAt(x, y float64) {
 	if id, ok := c.PaneAt(x, y); ok && id != c.focused {
-		c.setFocus(id)
+		c.enqueueControl(func() {
+			if p := c.panes[id]; p != nil && p.Workspace == c.currentWorkspace {
+				c.setFocus(id, true)
+			}
+		})
 	}
 }
 
