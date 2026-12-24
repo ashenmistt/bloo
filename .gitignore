@@ -1,3 +1,7 @@
 /bin/
 /Bloo.app/
 *.csv
+# Built by `make libghostty-vt` from a local ghostty checkout (see
+# Makefile) — a platform-specific binary, not source, so it isn't
+# committed.
+/third_party/
