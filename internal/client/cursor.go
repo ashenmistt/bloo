@@ -131,7 +131,7 @@ func (c *Client) drawCursor(screen *ebiten.Image, p *Pane, xOffset float64) {
 		return
 	}
 	opacity = min(opacity, 1)
-	_, _, r := c.cursorShape(p)
+	cell, style, r := c.cursorShape(p)
 	at := newPaneTransform(p, xOffset)
 	a, b := at.screen(point{r.x0, r.y0}), at.screen(point{r.x1, r.y1})
 	if xOffset == 0 && p.Scale.Done() && p.RectSettled() {
@@ -146,6 +146,13 @@ func (c *Client) drawCursor(screen *ebiten.Image, p *Pane, xOffset float64) {
 	cr, cg, cb, _ := parseHexColor(c.cfg.Border.FocusedColor).RGBA()
 	fill := premultiplied(cr, cg, cb, opacity)
 	vector.FillRect(dst, float32(a.x), float32(a.y), float32(b.x-a.x), float32(b.y-a.y), fill, false)
+	if style == vt.CursorBlock {
+		bg := p.Term.BackgroundColor()
+		if bg == nil {
+			bg = parseHexColor(c.cfg.Colors.Background)
+		}
+		p.Texture.DrawCursorGlyph(dst, cell, a.x, a.y, at.scale, bg, opacity)
+	}
 }
 
 func premultiplied(r, g, b uint32, alpha float64) color.RGBA64 {
