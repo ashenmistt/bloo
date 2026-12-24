@@ -90,25 +90,122 @@ func TestAnimatedValueBezierReachesTarget(t *testing.T) {
 	}
 }
 
-func TestAnimatedValueRetargetStartsFromCurrentPosition(t *testing.T) {
-	av := NewBezier(0, Linear, 1.0) // 1s linear for easy math
-	av.SetTarget(100)
-	av.Advance(0.5) // halfway: value should be ~50
-	mid := av.Value()
-	if !approxEq(mid, 50, 1) {
-		t.Fatalf("value at t=0.5 = %v, want ~50", mid)
+// An interrupted value must continue from where it is, at the speed it
+// has, and still arrive on time.
+func TestBezierRetargetIsContinuous(t *testing.T) {
+	for _, curve := range []Bezier{Linear, Snappy, Bouncy, {0.65, 0.05, 0.36, 1}} {
+		av := NewBezier(0, curve, 1.0)
+		av.SetTarget(100)
+		av.Advance(0.3)
+		before, velocity := av.Value(), av.velocity
+		av.SetTarget(0)
+		if av.Value() != before {
+			t.Fatalf("%v: value jumped on retarget: %v != %v", curve, av.Value(), before)
+		}
+		const h = 1e-5
+		av.Advance(h)
+		if got := (av.Value() - before) / h; !approxEq(got, velocity, 0.5+math.Abs(velocity)*0.01) {
+			t.Errorf("%v: velocity broke on retarget: %v -> %v", curve, velocity, got)
+		}
+		av.Advance(1)
+		if !av.Done() || av.Value() != 0 {
+			t.Errorf("%v: did not arrive: %v", curve, av.Value())
+		}
 	}
+}
 
-	// Interrupt: retarget to 0. The new leg must start from `mid`, not
-	// from the original start of 0, and must not jump.
-	av.SetTarget(0)
-	beforeStep := av.Value()
-	if beforeStep != mid {
-		t.Fatalf("value jumped on retarget: %v != %v", beforeStep, mid)
+func TestReconfigureLeavesLegInFlightAlone(t *testing.T) {
+	av := NewBezier(0, Linear, 1.0)
+	av.SetTarget(100)
+	av.Advance(0.5)
+	av.Reconfigure(Snappy, 0.1)
+	av.SetTarget(100)
+	av.Advance(0.1)
+	if !approxEq(av.Value(), 60, 1e-6) {
+		t.Fatalf("value = %v, want 60", av.Value())
 	}
-	av.Advance(0.0001)
-	if av.Value() > mid {
-		t.Fatalf("value moved away from new target instead of toward it")
+}
+
+func TestSpringIsFrameRateIndependent(t *testing.T) {
+	for name, s := range map[string]Spring{
+		"under":    {Stiffness: 238.1191, Damping: 24.21279333},
+		"critical": {Stiffness: 225, Damping: 30},
+		"over":     {Stiffness: 100, Damping: 60},
+		"mass":     {Stiffness: 300, Damping: 20, Mass: 2},
+	} {
+		// Every division of the same 0.2s must land on the same point.
+		run := func(steps []float64) (x, v float64) {
+			x, v = 0, 400
+			for _, dt := range steps {
+				x, v = s.Step(x, v, 1000, dt)
+			}
+			return
+		}
+		even := func(n int) []float64 {
+			out := make([]float64, n)
+			for i := range out {
+				out[i] = 0.2 / float64(n)
+			}
+			return out
+		}
+		wantX, wantV := run(even(1))
+		for _, steps := range [][]float64{even(12), even(24), {0.05, 0.001, 0.0333, 0.0157, 0.1}} {
+			if x, v := run(steps); !approxEq(x, wantX, 1e-9) || !approxEq(v, wantV, 1e-8) {
+				t.Errorf("%s: %d steps landed on (%v, %v), want (%v, %v)", name, len(steps), x, v, wantX, wantV)
+			}
+		}
+		// And the solution must satisfy m*x'' = -k*x - c*x'.
+		const h = 1e-6
+		x, v := s.Step(0, 400, 1000, 0.1)
+		_, v2 := s.Step(x, v, 1000, h)
+		mass := max(s.Mass, 1)
+		want := (-s.Stiffness*(x-1000) - s.Damping*v) / mass
+		if got := (v2 - v) / h; !approxEq(got, want, math.Abs(want)*0.01+1) {
+			t.Errorf("%s: acceleration %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestSpringRestScalesWithUnit(t *testing.T) {
+	settle := func(eps float64) (seconds, snap float64) {
+		av := NewSpring(0, Spring{Stiffness: 238.1191, Damping: 24.21279333}).Rest(eps)
+		av.SetTarget(1000)
+		for !av.Done() {
+			prev := av.Value()
+			av.Advance(1.0 / 120)
+			seconds += 1.0 / 120
+			snap = math.Abs(av.Value() - prev)
+		}
+		return
+	}
+	coarse, snap := settle(0.25)
+	if snap > 0.5 { // that frame's own motion plus at most the threshold
+		t.Errorf("the stopping frame moved the value by %v", snap)
+	}
+	if fine, _ := settle(1e-3); coarse > 0.75 || coarse >= fine {
+		t.Errorf("0.25px rest took %vs, 0.001px took %vs", coarse, fine)
+	}
+}
+
+func TestUndampedSpringStops(t *testing.T) {
+	av := NewSpring(0, Spring{Stiffness: 100})
+	av.SetTarget(1)
+	for range 60 * 11 {
+		av.Advance(1.0 / 60)
+	}
+	if !av.Done() || av.Value() != 1 {
+		t.Fatal("undamped spring never stopped")
+	}
+}
+
+func TestRangeBoundsOvershoot(t *testing.T) {
+	av := NewBezier(0, Bouncy, 0.2).Range(0, 1)
+	av.SetTarget(1)
+	for !av.Done() {
+		av.Advance(0.005)
+		if v := av.Value(); v < 0 || v > 1 {
+			t.Fatalf("value %v left its range", v)
+		}
 	}
 }
 
