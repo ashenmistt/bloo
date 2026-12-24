@@ -110,6 +110,8 @@ type Terminal interface {
 	// fallback never triggers and every pane ends up black-on-white
 	// regardless of configured theme colors.
 	SetDefaultColors(bg, fg color.Color)
+	// SetPalette sets ANSI colors 0-15.
+	SetPalette(ansi [16]color.Color)
 
 	SetCallbacks(Callbacks)
 	Close() error
