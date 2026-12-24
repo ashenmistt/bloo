@@ -298,9 +298,14 @@ func DrawPane(dst *ebiten.Image, shaders *Shaders, p PaneDraw) {
 
 	// Shadow and frame are texture-independent rects, so scaling them
 	// around the pane's center is just scaling X/Y/W/H — reuse the same
-	// draw functions unchanged by handing them a pre-scaled copy.
+	// draw functions unchanged by handing them a pre-scaled copy. Border
+	// width and corner radius scale too, so the border ring stays
+	// proportionally sized against the shrinking/growing box instead of
+	// holding constant pixel thickness while everything around it pops.
 	scaled := p
 	scaled.X, scaled.Y, scaled.W, scaled.H = CenterScaleRect(p.X, p.Y, p.W, p.H, scale)
+	scaled.BorderWidth *= scale
+	scaled.CornerRadius *= scale
 
 	drawFramePass(dst, shaders.Frame, scaled, alpha)
 
@@ -335,7 +340,7 @@ func DrawPane(dst *ebiten.Image, shaders *Shaders, p PaneDraw) {
 // drawContentPass draws the pane's content texture, anchored top-left
 // and clipped exactly like before (never stretched by real geometry
 // changes), then scales that already-clipped quad around the pane's
-// center by factor — the same transform drawFramePass/drawShadowPass
+// center by factor — the same transform drawFramePass/DrawPaneShadow
 // apply to their own rects, so the content visually pops in lockstep
 // with the border/shadow instead of just being cropped by a shrinking
 // clip window.
@@ -371,7 +376,7 @@ func drawContentPass(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, cente
 	opts.Uniforms = map[string]any{
 		"Origin":      [2]float32{float32(dx), float32(dy)},
 		"ClipSize":    [2]float32{float32(dw), float32(dh)},
-		"Radius":      float32(max(p.CornerRadius-inset, 0)),
+		"Radius":      float32(max(p.CornerRadius*scale-inset, 0)),
 		"Brightness":  float32(p.Brightness),
 		"Saturation":  float32(p.Saturation),
 		"DeviceScale": float32(p.DeviceScale),
@@ -445,6 +450,8 @@ func DrawPaneShadow(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, blend 
 		scale = 1
 	}
 	p.X, p.Y, p.W, p.H = CenterScaleRect(p.X, p.Y, p.W, p.H, scale)
+	p.CornerRadius *= scale
+	p.ShadowRadius *= scale
 	alpha := float32(p.Opacity)
 	margin := p.ShadowRadius
 	w, h := int(p.W+2*margin), int(p.H+2*margin+p.ShadowOffsetY)
