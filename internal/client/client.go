@@ -128,6 +128,7 @@ type Client struct {
 	// of a 1x placeholder.
 	scale float64
 
+	repeat     keyRepeater
 	dispatcher *Dispatcher
 	pending    []pendingSplit
 

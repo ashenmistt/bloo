@@ -9,6 +9,7 @@ import (
 	"bloo/internal/anim"
 	"bloo/internal/input"
 	"bloo/internal/layout"
+	"bloo/internal/platform"
 )
 
 const parseBudget = 3 * time.Millisecond
@@ -73,7 +74,9 @@ func (c *Client) Update(dt time.Duration) (stillAnimating bool) {
 		c.dispatch(action)
 	}
 
-	c.pollTextAndKeyInput()
+	if c.pollTextAndKeyInput(now) {
+		stillAnimating = true
+	}
 
 	// Output is taken first so that it can't overtake the control message
 	// that introduces its pane.
@@ -285,10 +288,12 @@ func (c *Client) dispatch(a Action) {
 }
 
 // pollTextAndKeyInput reads this frame's keyboard input and forwards it
-// to the focused pane, skipping anything consumed as a Cmd-shortcut.
-func (c *Client) pollTextAndKeyInput() {
-	if ebiten.IsKeyPressed(ebiten.KeyMeta) {
-		return // all Cmd-held input this frame was (or should be) a shortcut
+// to the focused pane, skipping anything consumed as a Cmd-shortcut. It
+// reports whether a held key is due to repeat.
+func (c *Client) pollTextAndKeyInput(now time.Time) (repeating bool) {
+	if ebiten.IsKeyPressed(ebiten.KeyMeta) || !ebiten.IsFocused() {
+		c.repeat.stop()
+		return false // all Cmd-held input this frame was (or should be) a shortcut
 	}
 	mods := input.Modifiers{
 		Shift: ebiten.IsKeyPressed(ebiten.KeyShift),
@@ -296,20 +301,40 @@ func (c *Client) pollTextAndKeyInput() {
 		Alt:   ebiten.IsKeyPressed(ebiten.KeyAlt),
 	}
 
-	for _, k := range specialKeysJustPressed() {
-		c.SendKey(k, 0, mods)
-	}
-
+	// Ctrl/Alt combos encode from the physical key, not IME text.
+	pressed := justPressed(specialKeyMap)
+	var text []rune
 	if mods.Ctrl || mods.Alt {
-		// Ctrl/Alt combos encode from the physical key, not IME text.
-		for _, r := range ctrlAltRunesJustPressed() {
-			c.SendKey(input.KeyNone, r, mods)
+		pressed = append(pressed, justPressed(letterKeyRunes)...)
+	} else {
+		text = ebiten.AppendInputChars(nil)
+		if _, special := specialKeyMap[c.repeat.key]; len(text) > 0 || !special {
+			c.repeat.stop() // text repeats by itself
 		}
-		return
 	}
+	c.sendKeys(c.repeat.poll(now, pressed, ebiten.IsKeyPressed, platform.KeyRepeat), text, mods)
+	return c.repeat.active
+}
 
-	runes := ebiten.AppendInputChars(nil)
-	for _, r := range runes {
+// sendKeys sends one frame's keys. Their order within a frame is unknown,
+// but Enter and Tab almost always end what was typed with them.
+func (c *Client) sendKeys(keys []ebiten.Key, text []rune, mods input.Modifiers) {
+	var last []input.Key
+	for _, k := range keys {
+		special, ok := specialKeyMap[k]
+		switch {
+		case !ok:
+			c.SendKey(input.KeyNone, letterKeyRunes[k], mods)
+		case special == input.KeyEnter || special == input.KeyTab:
+			last = append(last, special)
+		default:
+			c.SendKey(special, 0, mods)
+		}
+	}
+	for _, r := range text {
 		c.SendKey(input.KeyNone, r, input.Modifiers{})
+	}
+	for _, k := range last {
+		c.SendKey(k, 0, mods)
 	}
 }

@@ -36,11 +36,12 @@ var specialKeyMap = map[ebiten.Key]input.Key{
 	ebiten.KeyF12:        input.KeyF12,
 }
 
-func specialKeysJustPressed() []input.Key {
-	var out []input.Key
-	for ek, ik := range specialKeyMap {
-		if inpututil.IsKeyJustPressed(ek) {
-			out = append(out, ik)
+// justPressed returns the keys of m that went down this frame.
+func justPressed[V any](m map[ebiten.Key]V) []ebiten.Key {
+	var out []ebiten.Key
+	for k := range m {
+		if inpututil.IsKeyJustPressed(k) {
+			out = append(out, k)
 		}
 	}
 	return out
@@ -67,14 +68,4 @@ var letterKeyRunes = map[ebiten.Key]rune{
 	ebiten.KeyBackslash:    '\\',
 	ebiten.KeyMinus:        '-',
 	ebiten.KeySlash:        '/',
-}
-
-func ctrlAltRunesJustPressed() []rune {
-	var out []rune
-	for ek, r := range letterKeyRunes {
-		if inpututil.IsKeyJustPressed(ek) {
-			out = append(out, r)
-		}
-	}
-	return out
 }
