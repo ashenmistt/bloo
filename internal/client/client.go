@@ -1,9 +1,11 @@
 package client
 
 import (
+	"cmp"
 	"log"
 	"math"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,13 +22,6 @@ import (
 type outputMsg struct {
 	paneID uint32
 	data   []byte
-}
-
-func newAnimFromSpec(initial float64, spec config.EventSpec) *anim.AnimatedValue {
-	if spec.UseSpring {
-		return anim.NewSpring(initial, spec.Spring)
-	}
-	return anim.NewBezier(initial, spec.Curve, spec.Duration.Seconds())
 }
 
 // retarget configures a's curve/spring from spec and retargets it to
@@ -48,23 +43,62 @@ func (c *Client) retarget(a *anim.AnimatedValue, spec config.EventSpec, target f
 	a.SetTarget(target)
 }
 
-type pendingSplit struct {
-	targetPaneID uint32 // 0 if this is the very first pane in an empty workspace
-	workspace    int
-	cwd          string
+func (c *Client) retargetEvent(a *anim.AnimatedValue, event string, target float64) {
+	c.retarget(a, c.cfg.Resolve(event), target)
 }
 
-type wsTransition struct {
-	from, to  int
-	progress  *anim.AnimatedValue // 0 -> 1
-	direction float64             // +1 or -1
+// pendingSplit is a pane the server has been asked for but hasn't
+// confirmed yet.
+type pendingSplit struct {
+	placeholder  uint32 // stands in for its id until the server picks one
+	targetPaneID uint32 // may be an earlier placeholder; 0 if the workspace is empty
+	workspace    int
+	cwd          string
+	cols, rows   int
+	requestedAt  time.Time
+}
+
+const (
+	// firstLocalID starts the ids the client makes up itself, for
+	// placeholders and closing panes, clear of the server's.
+	firstLocalID = 1 << 31
+
+	// ptyResizeInterval is the least time between two resizes of one
+	// pane, so holding a grow key doesn't bury the shell in SIGWINCH.
+	ptyResizeInterval = 100 * time.Millisecond
+
+	// pendingTimeout is when to stop expecting a requested pane. The
+	// server stays silent if it fails to spawn a shell.
+	pendingTimeout = 5 * time.Second
+
+	maxReconnects = 5
+	focusPulseIn  = 0.07 // seconds the focus glow takes to flare up
+)
+
+// serverLink is what Client needs from its connection to blood.
+type serverLink interface {
+	CreatePane(workspace int, cwd string, cols, rows int) error
+	Input(paneID uint32, raw []byte) error
+	Resize(paneID uint32, cols, rows, pixelW, pixelH int) error
+	ClosePane(paneID uint32) error
+	SaveLayout(blob []byte) error
+	Detach() error
+	Close() error
 }
 
 // Client orchestrates panes, layout, input and animation. cmd/bloo's
 // Game wraps it with the window/HUD glue.
 type Client struct {
 	cfg  *config.Config
-	conn *ServerConn
+	conn serverLink
+
+	// blood exits with its last pane, so losing the connection is normal;
+	// the next new pane reconnects. See handleDisconnect.
+	dial       func() (*ServerConn, error)
+	online     bool
+	dialing    bool
+	reconnects int // since the last successful attach
+	wantOpen   int // panes to open once attached
 
 	atlas   *render.Atlas
 	shaders *render.Shaders
@@ -77,7 +111,6 @@ type Client struct {
 	shadowScratch *ebiten.Image
 
 	panes      map[uint32]*Pane
-	closing    map[uint32]bool
 	workspaces map[int]*layout.Node
 	zoomed     map[int]uint32
 	lastFocus  map[int]uint32
@@ -104,11 +137,13 @@ type Client struct {
 
 	sessionName string
 
-	startedAt   time.Time
-	borderAngle float64 // radians; see Update's comment on how this is derived
+	now         func() time.Time
+	nextLocalID uint32
+	borderAngle float64 // radians
 
 	outputMu    sync.Mutex
 	outputQueue []outputMsg
+	heldOutput  []outputMsg // for panes whose PaneCreated is still on its way
 
 	controlMu    sync.Mutex
 	controlQueue []func()
@@ -121,6 +156,22 @@ type Client struct {
 }
 
 func New(cfg *config.Config, socketPath, sessionName string) (*Client, error) {
+	c, err := newClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	c.sessionName = sessionName
+	c.dial = func() (*ServerConn, error) { return Connect(socketPath, "bloo", sessionName) }
+	conn, err := c.dial()
+	if err != nil {
+		return nil, err
+	}
+	c.adopt(conn)
+	return c, nil
+}
+
+// newClient builds a Client that isn't connected to anything.
+func newClient(cfg *config.Config) (*Client, error) {
 	// A 1x placeholder: the real device scale factor isn't known until
 	// the window exists. Ebitengine guarantees Layout/LayoutF runs
 	// before the first Update or Draw, so this is rebuilt at the real
@@ -133,31 +184,28 @@ func New(cfg *config.Config, socketPath, sessionName string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	c := &Client{
+	return &Client{
 		cfg: cfg, atlas: atlas, shaders: shaders,
-		panes: make(map[uint32]*Pane), closing: make(map[uint32]bool),
+		panes:      make(map[uint32]*Pane),
 		workspaces: make(map[int]*layout.Node), zoomed: make(map[int]uint32),
 		lastFocus:        make(map[int]uint32),
 		currentWorkspace: 1,
 		dispatcher:       NewDispatcher(cfg),
-		sessionName:      sessionName,
-		startedAt:        time.Now(),
+		now:              time.Now,
+		nextLocalID:      firstLocalID,
 		winW:             1280, winH: 800,
-	}
+	}, nil
+}
 
-	conn, err := Connect(socketPath, "bloo", sessionName)
-	if err != nil {
-		return nil, err
-	}
-	c.conn = conn
-	// OnAttachOk/OnPaneCreated/OnPaneExited run on ServerConn's reader
-	// goroutine. They must never touch c.panes/c.workspaces/etc.
-	// directly — those are main-goroutine-only state, read every frame
-	// by Update/Draw — so each one just enqueues a closure that
-	// Client.Update runs later, on the main goroutine. (OnReplay/
-	// OnOutput already go through their own byte-only queue; see
-	// enqueueOutput.)
+// adopt makes conn the live connection and starts reading from it.
+//
+// The callbacks run on ServerConn's reader goroutine. They must never
+// touch c.panes/c.workspaces/etc. directly — those are
+// main-goroutine-only state, read every frame by Update/Draw — so each
+// one just enqueues a closure that Client.Update runs later, on the main
+// goroutine. (OnReplay/OnOutput go through their own byte-only queue; see
+// enqueueOutput.)
+func (c *Client) adopt(conn *ServerConn) {
 	conn.OnAttachOk = func(ok proto.AttachOk) {
 		c.enqueueControl(func() { c.handleAttachOk(ok) })
 	}
@@ -169,8 +217,61 @@ func New(cfg *config.Config, socketPath, sessionName string) (*Client, error) {
 	conn.OnPaneExited = func(id uint32, code int) {
 		c.enqueueControl(func() { c.handlePaneExited(id, code) })
 	}
+	conn.OnDisconnect = func() { c.enqueueControl(c.handleDisconnect) }
+	c.conn, c.online = conn, true
+	conn.Start()
+}
 
-	return c, nil
+// handleDisconnect runs when blood goes away, usually because its last
+// pane exited, or because another window attached to the session. Either
+// way every pane here is dead; the window stays open and empty.
+func (c *Client) handleDisconnect() {
+	if c.quitRequested || !c.online {
+		return
+	}
+	c.conn.Close()
+	c.online = false
+	// A pane asked for while blood was already exiting is still wanted.
+	c.wantOpen += len(c.pending)
+	c.pending, c.heldOutput = nil, nil
+	for _, p := range c.panes {
+		if !p.closing {
+			c.startClosing(p)
+		}
+	}
+	clear(c.workspaces)
+	clear(c.zoomed)
+	clear(c.lastFocus)
+	c.setFocus(0, false)
+	if c.wantOpen > 0 {
+		c.reconnect()
+	}
+}
+
+// reconnect dials in the background, since starting blood takes a while
+// and must not stall a closing animation.
+func (c *Client) reconnect() {
+	if c.dialing || c.dial == nil {
+		return
+	}
+	if c.reconnects++; c.reconnects > maxReconnects {
+		log.Printf("bloo: giving up on blood after %d attempts", maxReconnects)
+		c.reconnects, c.wantOpen = 0, 0
+		return
+	}
+	c.dialing = true
+	go func() {
+		conn, err := c.dial()
+		c.enqueueControl(func() {
+			c.dialing = false
+			if err != nil {
+				log.Printf("bloo: reconnecting: %v", err)
+				c.reconnects, c.wantOpen = 0, 0
+				return
+			}
+			c.adopt(conn)
+		})
+	}()
 }
 
 // enqueueControl queues fn to run on the main goroutine during the next
@@ -195,6 +296,17 @@ func (c *Client) drainControlQueue() {
 }
 
 func (c *Client) handleAttachOk(ok proto.AttachOk) {
+	c.reconnects = 0
+	if len(ok.Panes) == 0 {
+		n := max(c.wantOpen, 1)
+		c.wantOpen = 0
+		for range n {
+			c.ActionNewPane()
+		}
+		return
+	}
+	c.wantOpen = 0
+
 	workspaces, zoomed := decodeLayoutBlob(ok.LayoutBlob)
 	if workspaces != nil {
 		c.workspaces = workspaces
@@ -204,36 +316,63 @@ func (c *Client) handleAttachOk(ok proto.AttachOk) {
 	}
 
 	for _, info := range ok.Panes {
-		rect := c.defaultRectFor(info.Workspace)
-		id := info.ID
-		p := NewPane(info.ID, info.Workspace, info.Cwd, info.Cols, info.Rows, c.atlas, rect.X, rect.Y, rect.W, rect.H, c.cfg, c.scale,
-			func(b []byte) { c.conn.Input(id, b) })
-		// Restored panes should appear instantly where the saved
-		// layout puts them, not animate in.
-		p.X.Jump(rect.X)
-		p.Y.Jump(rect.Y)
-		p.W.Jump(rect.W)
-		p.H.Jump(rect.H)
-		c.panes[info.ID] = p
-		if c.workspaces[info.Workspace] == nil {
-			c.workspaces[info.Workspace] = layout.NewLeaf(info.ID)
+		c.addPane(info.ID, info.Workspace, info.Cwd, info.Cols, info.Rows, layout.Rect{})
+	}
+	// Panes can have come and gone since the layout was saved.
+	for ws, tree := range c.workspaces {
+		for _, id := range layout.Leaves(tree) {
+			if c.panes[id] == nil {
+				tree, _ = layout.Close(tree, id)
+			}
+		}
+		c.workspaces[ws] = tree
+	}
+	slices.SortFunc(ok.Panes, func(a, b proto.PaneInfo) int { return cmp.Compare(a.ID, b.ID) })
+	for _, info := range ok.Panes {
+		// The tree wins over info.Workspace, which is only where the pane
+		// was created.
+		if ws, found := c.workspaceOf(info.ID); found {
+			c.panes[info.ID].Workspace = ws
+		} else {
+			c.workspaces[info.Workspace] = c.insertPane(c.workspaces[info.Workspace], 0, info.ID)
 		}
 	}
-	c.recomputeAllRects(true)
+	for ws, id := range c.zoomed {
+		if !containsPane(c.workspaces[ws], id) {
+			delete(c.zoomed, ws)
+		}
+	}
 
-	if len(ok.Panes) == 0 {
-		// Fresh session: create the very first pane.
-		c.pending = append(c.pending, pendingSplit{workspace: c.currentWorkspace, cwd: os.Getenv("HOME")})
-		cols, rows := c.cellsForNewPane(c.currentWorkspace)
-		if err := c.conn.CreatePane(c.currentWorkspace, os.Getenv("HOME"), cols, rows); err != nil {
-			log.Printf("bloo: CreatePane: %v", err)
-		}
-	} else {
-		for id := range c.panes {
-			c.focused = id
-			break
+	// Restored panes should appear instantly where the saved layout puts
+	// them, not animate in.
+	for ws := range c.workspaces {
+		c.placePanes(ws)
+	}
+	for _, p := range c.panes {
+		if c.hiddenByZoom(p) {
+			p.Opacity.Jump(0)
 		}
 	}
+	if c.workspaces[c.currentWorkspace] == nil {
+		for ws := 1; ws <= 9; ws++ {
+			if c.workspaces[ws] != nil {
+				c.currentWorkspace = ws
+				break
+			}
+		}
+	}
+	c.setFocus(c.focusFor(c.currentWorkspace), false)
+}
+
+// addPane creates a pane at rest in rect.
+func (c *Client) addPane(id uint32, ws int, cwd string, cols, rows int, rect layout.Rect) *Pane {
+	// Captured now: this runs on the pane's own goroutine, and c.conn can
+	// be replaced meanwhile.
+	conn := c.conn
+	p := NewPane(id, ws, cwd, cols, rows, c.atlas, rect.X, rect.Y, rect.W, rect.H, c.cfg, c.scale,
+		func(b []byte) { conn.Input(id, b) })
+	c.panes[id] = p
+	return p
 }
 
 // handleReplay/handleOutput run on ServerConn's reader goroutine. They
@@ -259,68 +398,69 @@ func (c *Client) enqueueOutput(paneID uint32, data []byte) {
 	ebiten.ScheduleFrame() //nolint:staticcheck // see cmd/bloo's note on FPSModeVsyncOffMinimum
 }
 
-// drainOutputQueue moves queued bytes into each target pane's own
-// inbox. Called once per frame from the main goroutine, before the
-// budgeted parse step.
-func (c *Client) drainOutputQueue() {
+func (c *Client) takeOutputQueue() []outputMsg {
 	c.outputMu.Lock()
+	defer c.outputMu.Unlock()
 	queue := c.outputQueue
 	c.outputQueue = nil
-	c.outputMu.Unlock()
+	return queue
+}
 
+// routeOutput moves queued bytes into each target pane's own inbox.
+// Called once per frame from the main goroutine, before the budgeted
+// parse step. The server starts streaming a new pane's output before it
+// announces the pane, so bytes for an unknown id are kept while one is
+// expected.
+func (c *Client) routeOutput(queue []outputMsg) {
+	queue = append(c.heldOutput, queue...)
+	c.heldOutput = nil
 	for _, msg := range queue {
 		if p, ok := c.panes[msg.paneID]; ok {
 			p.QueueOutput(msg.data)
+		} else if len(c.pending) > 0 {
+			c.heldOutput = append(c.heldOutput, msg)
 		}
 	}
 }
 
 func (c *Client) handlePaneCreated(id uint32) {
-	if len(c.pending) == 0 {
-		return
-	}
-	ps := c.pending[0]
-	c.pending = c.pending[1:]
-
-	cols, rows := c.cellsForNewPane(ps.workspace)
-	rect := c.defaultRectFor(ps.workspace)
-	p := NewPane(id, ps.workspace, ps.cwd, cols, rows, c.atlas, rect.X, rect.Y, rect.W, rect.H, c.cfg, c.scale,
-		func(b []byte) { c.conn.Input(id, b) })
-	c.panes[id] = p
-
-	tree := c.workspaces[ps.workspace]
-	if tree == nil {
-		c.workspaces[ps.workspace] = layout.NewLeaf(id)
-	} else if ps.targetPaneID != 0 {
-		rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
-		targetRect := rects[ps.targetPaneID]
-		newTree, err := layout.Split(tree, ps.targetPaneID, id, layoutRect(targetRect))
-		if err != nil {
-			log.Printf("bloo: Split: %v", err)
-		} else {
-			c.workspaces[ps.workspace] = newTree
+	c.dropStalePending()
+	// Without a matching request, open it at the focus; the impossible
+	// 1x1 makes fitTerminals send its real size.
+	ps := pendingSplit{targetPaneID: c.focused, workspace: c.currentWorkspace, cols: 1, rows: 1}
+	if len(c.pending) > 0 {
+		ps = c.pending[0]
+		c.pending = c.pending[1:]
+		for i := range c.pending {
+			if c.pending[i].targetPaneID == ps.placeholder {
+				c.pending[i].targetPaneID = id
+			}
 		}
 	}
+	ws := ps.workspace
 
-	c.animateLayoutChange(ps.workspace, config.EventOpen)
+	c.workspaces[ws] = c.insertPane(c.workspaces[ws], ps.targetPaneID, id)
+	if c.zoomed[ws] != 0 {
+		c.unzoom(ws) // or the new pane would open behind the zoomed one
+	}
+
+	p := c.addPane(id, ws, ps.cwd, ps.cols, ps.rows, c.layoutRects(ws)[id])
 	p.Opacity.Jump(0)
-	// 0.87, matching the spec's open-pop scale, not the smaller 0.92
-	// this used to carry: Scale was computed but never actually drawn
-	// until now (see render.DrawPane), so this value never had a
-	// visible effect to tune against before.
-	p.Scale.Jump(0.87)
-	spec := c.cfg.Resolve(config.EventOpen)
-	c.retarget(p.Opacity, spec, 1)
-	c.retarget(p.Scale, spec, 1)
+	p.Scale.Jump(c.cfg.Animation.OpenScale)
+	c.retargetEvent(p.Opacity, config.EventOpenFade, 1)
+	c.retargetEvent(p.Scale, config.EventOpen, 1)
+	c.applyLayout(ws, config.EventMove)
 
-	if ps.workspace == c.currentWorkspace {
-		c.focused = id
+	if ws == c.currentWorkspace {
+		c.setFocus(id, false)
+	} else {
+		c.lastFocus[ws] = id
 	}
 	c.saveLayout()
 }
 
 func (c *Client) handlePaneExited(paneID uint32, _ int) {
-	c.removePaneFromTree(paneID)
+	c.removePane(paneID)
 }
 
 // --- actions ---
@@ -333,19 +473,55 @@ func (c *Client) focusedPane() *Pane {
 }
 
 func (c *Client) ActionNewPane() {
-	fp := c.focusedPane()
+	if !c.online {
+		c.wantOpen++
+		c.reconnect()
+		return
+	}
+	c.dropStalePending()
 	ws := c.currentWorkspace
 	cwd := os.Getenv("HOME")
-	var target uint32
-	if fp != nil {
+	target := c.focused
+	if fp := c.focusedPane(); fp != nil {
 		cwd = fp.Cwd
-		target = fp.ID
 	}
-	c.pending = append(c.pending, pendingSplit{targetPaneID: target, workspace: ws, cwd: cwd})
-	cols, rows := c.cellsForNewPane(ws)
+	// Focus will be on the last pane still on its way, so split that one.
+	for _, ps := range c.pending {
+		if ps.workspace == ws {
+			target, cwd = ps.placeholder, ps.cwd
+		}
+	}
+
+	// Work out where the pane will end up, so its shell starts at the
+	// right size instead of being resized as soon as it opens.
+	placeholder := c.newLocalID()
+	tree := c.workspaces[ws]
+	for _, ps := range c.pending {
+		if ps.workspace == ws {
+			tree = c.insertPane(tree, ps.targetPaneID, ps.placeholder)
+		}
+	}
+	rect := c.rectsOf(c.insertPane(tree, target, placeholder))[placeholder]
+	cols, rows := c.cellsFor(rect.W, rect.H)
+
+	c.pending = append(c.pending, pendingSplit{
+		placeholder: placeholder, targetPaneID: target, workspace: ws,
+		cwd: cwd, cols: cols, rows: rows, requestedAt: c.now(),
+	})
 	if err := c.conn.CreatePane(ws, cwd, cols, rows); err != nil {
 		log.Printf("bloo: CreatePane: %v", err)
 	}
+}
+
+func (c *Client) dropStalePending() {
+	c.pending = slices.DeleteFunc(c.pending, func(ps pendingSplit) bool {
+		return c.now().Sub(ps.requestedAt) > pendingTimeout
+	})
+}
+
+func (c *Client) newLocalID() uint32 {
+	c.nextLocalID++
+	return c.nextLocalID
 }
 
 func (c *Client) ActionClosePane() {
@@ -356,48 +532,71 @@ func (c *Client) ActionClosePane() {
 	if err := c.conn.ClosePane(id); err != nil {
 		log.Printf("bloo: ClosePane: %v", err)
 	}
-	c.removePaneFromTree(id)
+	c.removePane(id)
 }
 
-func (c *Client) removePaneFromTree(id uint32) {
-	p, ok := c.panes[id]
-	if !ok || c.closing[id] {
+// removePane takes a pane out of the layout. Its neighbours start moving
+// into the space at the same moment it starts to shrink and fade.
+func (c *Client) removePane(id uint32) {
+	p := c.panes[id]
+	if p == nil {
 		return
 	}
-	var ws int
-	var found bool
-	for w, tree := range c.workspaces {
-		if containsPane(tree, id) {
-			ws, found = w, true
-			break
-		}
-	}
-	if !found {
-		delete(c.panes, id)
+	ws, inTree := c.workspaceOf(id)
+	heir := c.heir(ws, id)
+	c.startClosing(p)
+	if !inTree {
 		return
 	}
-
-	c.closing[id] = true
-	spec := c.cfg.Resolve(config.EventClose)
-	c.retarget(p.Opacity, spec, 0)
-	// A bit less dramatic than the open pop's 0.87 (not 0.94's old
-	// value, same reasoning as handlePaneCreated): close plays over a
-	// shorter, snappier curve, where shrinking as far as open's 0.87
-	// read as too abrupt once Scale actually rendered.
-	c.retarget(p.Scale, spec, 0.90)
-
-	newTree, err := layout.Close(c.workspaces[ws], id)
-	if err == nil {
-		c.workspaces[ws] = newTree
-	}
+	c.detachFromTree(ws, id, heir)
+	c.applyLayout(ws, config.EventMove)
 	if c.focused == id {
-		c.focused = firstLeaf(c.workspaces[ws])
+		c.setFocus(heir, true)
+	}
+	c.saveLayout()
+}
+
+// startClosing turns p into a snapshot that shrinks and fades until
+// reapClosedPanes drops it. It gets an id of its own, so nothing the
+// server says can reach it, and so a restarted blood can reuse the old one.
+func (c *Client) startClosing(p *Pane) {
+	delete(c.panes, p.ID)
+	p.ID = c.newLocalID()
+	c.panes[p.ID] = p
+	p.closing, p.departing = true, false
+	p.takeInbox()
+	c.retargetEvent(p.Scale, config.EventClose, c.cfg.Animation.CloseScale)
+	c.retargetEvent(p.Opacity, config.EventCloseFade, 0)
+}
+
+// detachFromTree removes a pane from ws's tree and from everything that
+// refers to it there.
+func (c *Client) detachFromTree(ws int, id, heir uint32) {
+	if tree, err := layout.Close(c.workspaces[ws], id); err == nil {
+		c.workspaces[ws] = tree
 	}
 	if c.zoomed[ws] == id {
 		delete(c.zoomed, ws)
 	}
-	c.animateLayoutChange(ws, config.EventClose)
-	c.saveLayout()
+	if c.lastFocus[ws] == id {
+		c.lastFocus[ws] = heir
+	}
+}
+
+// heir picks who gets focus when a pane goes away: the closest pane of
+// the sibling subtree, which is what expands into its space.
+func (c *Client) heir(ws int, id uint32) uint32 {
+	rects := c.rectsOf(c.workspaces[ws])
+	r := rects[id]
+	var best uint32
+	bestDist := math.Inf(1)
+	for _, other := range layout.Leaves(layout.Sibling(c.workspaces[ws], id)) {
+		o := rects[other]
+		if d := math.Hypot(o.X+o.W/2-r.X-r.W/2, o.Y+o.H/2-r.Y-r.H/2); d < bestDist {
+			best, bestDist = other, d
+		}
+	}
+	return best
 }
 
 func (c *Client) ActionFocusDir(dir layout.Direction) {
@@ -405,35 +604,46 @@ func (c *Client) ActionFocusDir(dir layout.Direction) {
 	if tree == nil || c.focused == 0 {
 		return
 	}
-	rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
-	if next, ok := layout.FindNeighbor(rects, c.focused, dir); ok {
-		c.setFocus(next)
+	if next, ok := layout.FindNeighbor(c.rectsOf(tree), c.focused, dir); ok {
+		c.setFocus(next, true)
 	}
 }
 
-func (c *Client) setFocus(id uint32) {
-	if old := c.focusedPane(); old != nil {
-		spec := c.cfg.Resolve(config.EventFocus)
-		c.retarget(old.BorderFocus, spec, 0)
-	}
+// setFocus is the only place focus changes. id is a pane on the current
+// workspace, or 0 for none. pulse flares the glow, for when the eye has
+// to find where focus went.
+func (c *Client) setFocus(id uint32, pulse bool) {
+	p := c.panes[id]
+	pulse = pulse && id != c.focused
 	c.focused = id
-	c.lastFocus[c.currentWorkspace] = id
-	if p := c.focusedPane(); p != nil {
-		spec := c.cfg.Resolve(config.EventFocus)
-		c.retarget(p.BorderFocus, spec, 1)
-
-		// Not a config-resolved event (no curve/duration to disable),
-		// but the same "animations off" toggle should still suppress
-		// this brief flare-and-decay, not just eased SetTarget calls.
-		if !c.cfg.Animation.Enabled {
-			p.PulseGlow.Jump(0)
-		} else {
-			pulseSeconds := float64(c.cfg.Border.FocusPulseMs) / 1000
-			p.PulseGlow.Jump(1)
-			p.PulseGlow.Reconfigure(anim.Snappy, pulseSeconds)
-			p.PulseGlow.SetTarget(0)
+	if p != nil {
+		ws := c.currentWorkspace
+		c.lastFocus[ws] = id
+		if z := c.zoomed[ws]; z != 0 && z != id {
+			c.unzoom(ws)
+			c.saveLayout()
 		}
 	}
+	for _, other := range c.panes {
+		amount := 0.0
+		if other == p {
+			amount = 1
+		}
+		c.retargetEvent(other.BorderFocus, config.EventFocus, amount)
+	}
+	if p != nil && pulse && c.cfg.Animation.Enabled && c.cfg.Border.FocusPulseMs > 0 {
+		// Fades back out in advance.
+		p.PulseGlow.Reconfigure(anim.Snappy, focusPulseIn)
+		p.PulseGlow.SetTarget(1)
+	}
+}
+
+// focusFor is the pane to focus on arriving at ws.
+func (c *Client) focusFor(ws int) uint32 {
+	if last := c.lastFocus[ws]; containsPane(c.workspaces[ws], last) {
+		return last
+	}
+	return firstLeaf(c.workspaces[ws])
 }
 
 func (c *Client) ActionSwapDir(dir layout.Direction) {
@@ -441,8 +651,7 @@ func (c *Client) ActionSwapDir(dir layout.Direction) {
 	if tree == nil || c.focused == 0 {
 		return
 	}
-	rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
-	other, ok := layout.FindNeighbor(rects, c.focused, dir)
+	other, ok := layout.FindNeighbor(c.rectsOf(tree), c.focused, dir)
 	if !ok {
 		return
 	}
@@ -451,7 +660,7 @@ func (c *Client) ActionSwapDir(dir layout.Direction) {
 		return
 	}
 	c.workspaces[c.currentWorkspace] = newTree
-	c.animateLayoutChange(c.currentWorkspace, config.EventSwap)
+	c.applyLayout(c.currentWorkspace, config.EventSwap)
 	c.saveLayout()
 }
 
@@ -465,84 +674,80 @@ func (c *Client) ActionGrow(dir layout.Direction) {
 		return
 	}
 	c.workspaces[c.currentWorkspace] = newTree
-	c.animateLayoutChange(c.currentWorkspace, config.EventResize)
+	c.applyLayout(c.currentWorkspace, config.EventResize)
 	c.saveLayout()
 }
 
 func (c *Client) ActionToggleZoom() {
 	ws := c.currentWorkspace
 	if c.zoomed[ws] != 0 {
-		delete(c.zoomed, ws)
-	} else if c.focused != 0 {
-		c.zoomed[ws] = c.focused
+		c.unzoom(ws)
+	} else if p := c.focusedPane(); p != nil {
+		c.zoomed[ws] = p.ID
+		p.raised = true
+		c.applyLayout(ws, config.EventZoom)
 	}
-	c.animateLayoutChange(ws, config.EventZoom)
 	c.saveLayout()
+}
+
+func (c *Client) unzoom(ws int) {
+	if p := c.panes[c.zoomed[ws]]; p != nil {
+		p.raised = true
+	}
+	delete(c.zoomed, ws)
+	c.applyLayout(ws, config.EventZoom)
 }
 
 func (c *Client) ActionSwitchWorkspace(n int) {
 	if n == c.currentWorkspace {
 		return
 	}
-	direction := 1.0
-	if n < c.currentWorkspace {
-		direction = -1
+	for id, p := range c.panes {
+		if p.departing && containsPane(c.workspaces[n], id) {
+			c.land(p)
+		}
 	}
-	spec := c.cfg.Resolve(config.EventWorkspace)
-	prog := newAnimFromSpec(0, spec)
-	if c.cfg.Animation.Enabled {
-		prog.SetTarget(1)
-	} else {
-		prog.Jump(1)
-	}
-	c.transition = &wsTransition{from: c.currentWorkspace, to: n, progress: prog, direction: direction}
-
+	c.slideTo(n)
 	c.currentWorkspace = n
-	if last, ok := c.lastFocus[n]; ok {
-		c.focused = last
-	} else {
-		c.focused = firstLeaf(c.workspaces[n])
-	}
+	c.setFocus(c.focusFor(n), false)
 }
 
+// ActionMoveToWorkspace sends the focused pane to workspace n. It fades
+// out where it is, like a closing pane, and is waiting in place on n.
 func (c *Client) ActionMoveToWorkspace(n int) {
-	if c.focused == 0 || n == c.currentWorkspace {
-		return
-	}
-	id := c.focused
+	id, oldWS := c.focused, c.currentWorkspace
 	p := c.panes[id]
-	if p == nil {
+	if p == nil || n == oldWS {
 		return
 	}
-	oldWS := c.currentWorkspace
-	newTree, err := layout.Close(c.workspaces[oldWS], id)
-	if err == nil {
-		c.workspaces[oldWS] = newTree
-	}
-	c.focused = firstLeaf(c.workspaces[oldWS])
-	c.animateLayoutChange(oldWS, config.EventClose)
+	heir := c.heir(oldWS, id)
+	c.detachFromTree(oldWS, id, heir)
+	c.workspaces[n] = c.insertPane(c.workspaces[n], c.focusFor(n), id)
+	delete(c.zoomed, n)
+	c.lastFocus[n] = id
 
-	p.Workspace = n
-	if c.workspaces[n] == nil {
-		c.workspaces[n] = layout.NewLeaf(id)
-	} else {
-		rects := layout.ComputeRects(c.workspaces[n], c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
-		var anyID uint32
-		for pid := range rects {
-			anyID = pid
-			break
-		}
-		if anyID != 0 {
-			newTree, err := layout.Split(c.workspaces[n], anyID, id, layoutRect(rects[anyID]))
-			if err == nil {
-				c.workspaces[n] = newTree
-			}
-		}
-	}
-	if n == c.currentWorkspace {
-		c.animateLayoutChange(n, config.EventOpen)
-	}
+	p.departing = true
+	c.retargetEvent(p.Scale, config.EventClose, c.cfg.Animation.CloseScale)
+	c.retargetEvent(p.Opacity, config.EventCloseFade, 0)
+
+	c.applyLayout(oldWS, config.EventMove)
+	c.applyLayout(n, config.EventMove)
+	c.setFocus(heir, true)
 	c.saveLayout()
+}
+
+// land puts a pane that left for another workspace in its place there.
+func (c *Client) land(p *Pane) {
+	p.departing = false
+	if ws, ok := c.workspaceOf(p.ID); ok {
+		p.Workspace = ws
+		p.jumpRect(c.layoutRects(ws)[p.ID])
+	}
+	p.Scale.Jump(1)
+	p.Opacity.Jump(1)
+	if c.hiddenByZoom(p) {
+		p.Opacity.Jump(0)
+	}
 }
 
 func (c *Client) ActionPaste(text string) {
@@ -558,7 +763,9 @@ func (c *Client) ActionPaste(text string) {
 
 func (c *Client) ActionDetach() {
 	c.saveLayout()
-	_ = c.conn.Detach()
+	if c.online {
+		_ = c.conn.Detach()
+	}
 	c.quitRequested = true
 }
 
@@ -593,82 +800,89 @@ func (c *Client) workspaceBounds() layout.Rect {
 	return layout.Rect{X: 0, Y: 0, W: c.winW, H: c.winH}
 }
 
-func (c *Client) defaultRectFor(ws int) layout.Rect {
-	rects := layout.ComputeRects(c.workspaces[ws], c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
-	if len(rects) == 0 {
-		b := c.workspaceBounds()
-		g := c.cfg.Gaps.Outer * c.scale
-		return layout.Rect{X: g, Y: g, W: b.W - 2*g, H: b.H - 2*g}
-	}
-	for _, r := range rects {
-		return r
-	}
-	return layout.Rect{}
+// rectsOf tiles tree over the window, ignoring zoom.
+func (c *Client) rectsOf(tree *layout.Node) map[uint32]layout.Rect {
+	return layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
 }
 
-func (c *Client) cellsForNewPane(ws int) (cols, rows int) {
-	rect := c.defaultRectFor(ws)
+// layoutRects is where every pane of ws belongs.
+func (c *Client) layoutRects(ws int) map[uint32]layout.Rect {
+	rects := c.rectsOf(c.workspaces[ws])
+	if id := c.zoomed[ws]; id != 0 {
+		full := layout.ComputeRects(layout.NewLeaf(id), c.workspaceBounds(), c.cfg.Gaps.Outer*c.scale)
+		rects[id] = full[id]
+	}
+	return rects
+}
+
+// insertPane splits target to make room for id. A target that is gone
+// falls back to the first pane; splitting an empty tree fills it.
+func (c *Client) insertPane(tree *layout.Node, target, id uint32) *layout.Node {
+	if tree == nil {
+		return layout.NewLeaf(id)
+	}
+	if !containsPane(tree, target) {
+		target = firstLeaf(tree)
+	}
+	split, err := layout.Split(tree, target, id, c.rectsOf(tree)[target])
+	if err != nil {
+		log.Printf("bloo: Split: %v", err)
+		return tree
+	}
+	return split
+}
+
+func (c *Client) workspaceOf(id uint32) (ws int, ok bool) {
+	for ws, tree := range c.workspaces {
+		if containsPane(tree, id) {
+			return ws, true
+		}
+	}
+	return 0, false
+}
+
+func (c *Client) hiddenByZoom(p *Pane) bool {
+	z := c.zoomed[p.Workspace]
+	return z != 0 && z != p.ID
+}
+
+// cellsFor is the terminal size that fits a w x h pane.
+func (c *Client) cellsFor(w, h float64) (cols, rows int) {
 	cw, ch := c.atlas.CellSize()
 	pad := 2 * c.cfg.Font.InnerPadding * c.scale
-	return max(int((rect.W-pad)/cw), 1), max(int((rect.H-pad)/ch), 1)
+	return max(int((w-pad)/cw), 1), max(int((h-pad)/ch), 1)
 }
 
-// animateLayoutChange recomputes rects for a workspace and retargets
-// every pane's animation using the curve/duration for eventName.
-func (c *Client) animateLayoutChange(ws int, eventName string) {
-	spec := c.cfg.Resolve(eventName)
-	tree := c.workspaces[ws]
-
-	if zoomedID, isZoomed := c.zoomed[ws]; isZoomed {
-		b := c.workspaceBounds()
-		g := c.cfg.Gaps.Outer * c.scale
-		full := layout.Rect{X: g, Y: g, W: b.W - 2*g, H: b.H - 2*g}
-		for id, p := range c.panesInWorkspace(ws) {
-			if id == zoomedID {
-				c.retargetPane(p, full, spec)
-				c.retarget(p.Opacity, spec, 1)
-			} else {
-				c.retarget(p.Opacity, spec, 0)
-			}
+// applyLayout sends every pane of a workspace towards where it belongs,
+// using event's curve. Panes under a zoomed one fade out in place.
+func (c *Client) applyLayout(ws int, event string) {
+	spec := c.cfg.Resolve(event)
+	for id, r := range c.layoutRects(ws) {
+		p := c.panes[id]
+		if p == nil || p.departing {
+			continue
 		}
-		return
-	}
-
-	rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
-	for id, p := range c.panesInWorkspace(ws) {
-		if r, ok := rects[id]; ok {
-			c.retargetPane(p, r, spec)
-			c.retarget(p.Opacity, spec, 1)
+		if p.Opacity.Value() == 0 {
+			p.jumpRect(r) // nothing to see gliding
+		} else {
+			c.retarget(p.X, spec, r.X)
+			c.retarget(p.Y, spec, r.Y)
+			c.retarget(p.W, spec, r.W)
+			c.retarget(p.H, spec, r.H)
+		}
+		if c.hiddenByZoom(p) {
+			c.retargetEvent(p.Opacity, config.EventCloseFade, 0)
+		} else {
+			c.retargetEvent(p.Opacity, config.EventOpenFade, 1)
 		}
 	}
 }
 
-func (c *Client) retargetPane(p *Pane, r layout.Rect, spec config.EventSpec) {
-	c.retarget(p.X, spec, r.X)
-	c.retarget(p.Y, spec, r.Y)
-	c.retarget(p.W, spec, r.W)
-	c.retarget(p.H, spec, r.H)
-}
-
-func (c *Client) recomputeAllRects(jump bool) {
-	for ws := range c.workspaces {
-		rects := layout.ComputeRects(c.workspaces[ws], c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
-		for id, p := range c.panesInWorkspace(ws) {
-			r, ok := rects[id]
-			if !ok {
-				continue
-			}
-			if jump {
-				p.X.Jump(r.X)
-				p.Y.Jump(r.Y)
-				p.W.Jump(r.W)
-				p.H.Jump(r.H)
-			} else {
-				p.X.SetTarget(r.X)
-				p.Y.SetTarget(r.Y)
-				p.W.SetTarget(r.W)
-				p.H.SetTarget(r.H)
-			}
+// placePanes puts a workspace's panes where they belong, unanimated.
+func (c *Client) placePanes(ws int) {
+	for id, r := range c.layoutRects(ws) {
+		if p := c.panes[id]; p != nil && !p.departing {
+			p.jumpRect(r)
 		}
 	}
 }
@@ -684,24 +898,31 @@ func (c *Client) panesInWorkspace(ws int) map[uint32]*Pane {
 }
 
 func (c *Client) saveLayout() {
+	if !c.online {
+		return
+	}
 	blob := encodeLayoutBlob(c.workspaces, c.zoomed)
 	if err := c.conn.SaveLayout(blob); err != nil {
 		log.Printf("bloo: SaveLayout: %v", err)
 	}
 }
 
-// Resize handles a live window resize and/or device-scale-factor change
-// (cmd/bloo's LayoutF calls this on essentially every frame with the
-// window's current *physical* pixel size and scale — see its doc
-// comment): per spec, "no animation; layout follows the window live."
-// PTY resize is still debounced to the settle-check in Update, not sent
-// on every single resize event.
+// Resize handles a live window resize and/or device-scale-factor change:
+// per spec, "no animation; layout follows the window live." cmd/bloo's
+// LayoutF calls this on every frame, so an unchanged size must not touch
+// anything: jumping the rects here would cut every animation short.
+// The PTYs follow at fitTerminals' limited rate.
 func (c *Client) Resize(w, h, scale float64) {
+	if w == c.winW && h == c.winH && scale == c.scale {
+		return
+	}
 	if scale != c.scale {
 		c.rescale(scale)
 	}
 	c.winW, c.winH = w, h
-	c.recomputeAllRects(true)
+	for ws := range c.workspaces {
+		c.placePanes(ws)
+	}
 }
 
 // rescale rebuilds the glyph atlas and every pane's texture at the new
@@ -719,11 +940,17 @@ func (c *Client) rescale(scale float64) {
 		return
 	}
 	c.atlas = atlas
-	padding, lineThickness, backgroundOpacity := paneTextureMetrics(c.cfg, scale)
-	for _, p := range c.panes {
+	padding, lineThickness := paneTextureMetrics(c.cfg, scale)
+	for id, p := range c.panes {
+		if p.closing {
+			// Laid out in the old pixels, and gone in a moment anyway.
+			p.Term.Close()
+			delete(c.panes, id)
+			continue
+		}
 		p.Texture = render.NewPaneTexture(c.atlas, p.Cols, p.Rows,
 			parseHexColor(c.cfg.Colors.Foreground), parseHexColor(c.cfg.Colors.Background),
-			padding, lineThickness, backgroundOpacity)
+			padding, lineThickness)
 		p.Dirty = true
 	}
 	cw, ch := c.atlas.CellSize()
@@ -752,8 +979,6 @@ func firstLeaf(n *layout.Node) uint32 {
 	}
 	return firstLeaf(n.Second)
 }
-
-func layoutRect(r layout.Rect) layout.Rect { return r }
 
 func (c *Client) Close() {
 	for _, p := range c.panes {

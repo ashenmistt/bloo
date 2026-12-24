@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"bloo/internal/anim"
 	"bloo/internal/config"
 	"bloo/internal/layout"
 	"bloo/internal/render"
@@ -93,7 +92,7 @@ func TestUpdateCursorTrail(t *testing.T) {
 	// slides out together with its pane.
 	old := newPaneTransform(p, 0).screen(c.trail.corners[3])
 	addCursorTestPane(t, c, 2, 2, 100)
-	c.transition = &wsTransition{from: 1, to: 2, progress: anim.NewBezier(0, anim.Linear, 1), direction: 1}
+	c.transition = &wsTransition{from: 1, to: 2, progress: 0, direction: 1}
 	c.currentWorkspace, c.focused = 2, 2
 	c.updateCursorTrail(0)
 	at := newPaneTransform(c.panes[2], c.workspaceOffset(2))

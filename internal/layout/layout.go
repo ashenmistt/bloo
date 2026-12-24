@@ -3,7 +3,10 @@
 // nothing about rendering, animation or the GUI — only geometry.
 package layout
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 type Orientation int
 
@@ -148,14 +151,36 @@ func Close(root *Node, paneID uint32) (*Node, error) {
 		// paneID was the whole tree.
 		return nil, nil
 	}
-	parent := path[len(path)-1]
-	var sibling *Node
-	if parent.tookFirst {
-		sibling = parent.node.Second
-	} else {
-		sibling = parent.node.First
+	return rebuild(path[:len(path)-1], path[len(path)-1].sibling()), nil
+}
+
+func (e pathEntry) sibling() *Node {
+	if e.tookFirst {
+		return e.node.Second
 	}
-	return rebuild(path[:len(path)-1], sibling), nil
+	return e.node.First
+}
+
+// Sibling returns the subtree that shares paneID's parent split, which is
+// what takes over its space when it closes. It is nil if paneID is alone
+// or not in the tree.
+func Sibling(root *Node, paneID uint32) *Node {
+	path, _ := findPath(root, paneID)
+	if len(path) == 0 {
+		return nil
+	}
+	return path[len(path)-1].sibling()
+}
+
+// Leaves lists the pane ids in tree order.
+func Leaves(n *Node) []uint32 {
+	if n == nil {
+		return nil
+	}
+	if n.Leaf {
+		return []uint32{n.PaneID}
+	}
+	return append(Leaves(n.First), Leaves(n.Second)...)
 }
 
 // Swap exchanges the positions (not the ids) of two leaves in the tree.
@@ -227,12 +252,14 @@ func AdjustRatio(root *Node, paneID uint32, dir Direction, delta float64) (*Node
 
 // ComputeRects walks the tree and returns the target rect for every pane,
 // given the overall window bounds and the gap (in pixels) to leave
-// between panes and from the window edge.
+// between panes and from the window edge. Rects sit on whole pixels: edges
+// are rounded, not sizes, so neighbours keep an exact gap between them.
 func ComputeRects(root *Node, bounds Rect, gap float64) map[uint32]Rect {
 	out := make(map[uint32]Rect)
 	if root == nil {
 		return out
 	}
+	gap = math.Round(gap)
 	inner := Rect{
 		X: bounds.X + gap,
 		Y: bounds.Y + gap,
@@ -245,7 +272,8 @@ func ComputeRects(root *Node, bounds Rect, gap float64) map[uint32]Rect {
 
 func computeRectsInto(node *Node, r Rect, gap float64, out map[uint32]Rect) {
 	if node.Leaf {
-		out[node.PaneID] = r
+		x, y := math.Round(r.X), math.Round(r.Y)
+		out[node.PaneID] = Rect{X: x, Y: y, W: math.Round(r.X+r.W) - x, H: math.Round(r.Y+r.H) - y}
 		return
 	}
 	switch node.Orientation {

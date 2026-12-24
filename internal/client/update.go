@@ -6,14 +6,11 @@ import (
 
 	"github.com/hajimehoshi/ebiten/v2"
 
+	"bloo/internal/anim"
 	"bloo/internal/input"
 	"bloo/internal/layout"
 )
 
-// Update advances one frame of client-side state: animations, settled
-// resizes, dispatcher actions, and keyboard/text input to the focused
-// pane. It reports whether anything is still animating (the caller uses
-// this to decide whether to keep driving frames or go idle).
 const parseBudget = 3 * time.Millisecond
 
 func (c *Client) LastParseTime() time.Duration { return c.lastParseTime }
@@ -59,8 +56,17 @@ func (c *Client) ConsumePasteRequested() bool {
 	return v
 }
 
+// Update advances one frame of client-side state: animations, dispatcher
+// actions, keyboard/text input to the focused pane, server events and
+// resizes. It reports whether anything is still animating (the caller uses
+// this to decide whether to keep driving frames or go idle).
 func (c *Client) Update(dt time.Duration) (stillAnimating bool) {
-	now := time.Now()
+	now := c.now()
+
+	// Before anything can start a new animation: dt covers the time up to
+	// this frame, and after an idle gap it is stale, so an animation that
+	// starts now must first be drawn at exactly its starting point.
+	c.advance(dt.Seconds())
 
 	for _, action := range c.dispatcher.Poll(now) {
 		c.dispatch(action)
@@ -68,8 +74,11 @@ func (c *Client) Update(dt time.Duration) (stillAnimating bool) {
 
 	c.pollTextAndKeyInput()
 
+	// Output is taken first so that it can't overtake the control message
+	// that introduces its pane.
+	output := c.takeOutputQueue()
 	c.drainControlQueue()
-	c.drainOutputQueue()
+	c.routeOutput(output)
 	c.lastParseTime = c.parsePanes(parseBudget)
 	if c.pendingOutputRemains() {
 		// A firehose pane (e.g. `cat hugefile`) exhausted this frame's
@@ -78,50 +87,58 @@ func (c *Client) Update(dt time.Duration) (stillAnimating bool) {
 		stillAnimating = true
 	}
 
-	dtSec := dt.Seconds()
-	for _, p := range c.panes {
-		p.X.Advance(dtSec)
-		p.Y.Advance(dtSec)
-		p.W.Advance(dtSec)
-		p.H.Advance(dtSec)
-		p.Opacity.Advance(dtSec)
-		p.Scale.Advance(dtSec)
-		p.BorderFocus.Advance(dtSec)
-		p.PulseGlow.Advance(dtSec)
+	if c.fitTerminals(now) {
+		stillAnimating = true
+	}
+	c.finishPanes()
 
-		if !p.X.Done() || !p.Y.Done() || !p.W.Done() || !p.H.Done() ||
-			!p.Opacity.Done() || !p.Scale.Done() || !p.BorderFocus.Done() ||
-			!p.PulseGlow.Done() {
+	for _, p := range c.panes {
+		if p.moving() {
 			stillAnimating = true
 		}
 	}
-
-	// The border gradient's angle is derived from wall-clock time, not
-	// accumulated per-frame dt: it needs to read correctly however
-	// irregularly frames arrive (including right after an idle gap),
-	// and — deliberately — does NOT force continuous rendering just to
-	// keep it spinning. The spec's "~0% CPU when idle" is a hard
-	// requirement; a purely cosmetic rotating border is not worth
-	// keeping the display link alive for. It animates smoothly whenever
-	// the app is already rendering for some other reason, and simply
-	// holds its angle during true idle.
-	c.borderAngle = math.Mod(time.Since(c.startedAt).Seconds()*2*math.Pi/max(c.cfg.Border.RotationSeconds, 0.001), 2*math.Pi)
-
-	c.settleResizes()
-	c.reapClosedPanes()
-
 	if c.transition != nil {
-		c.transition.progress.Advance(dtSec)
 		stillAnimating = true
-		if c.transition.progress.Done() {
-			c.transition = nil
-		}
 	}
 
+	// Last, so the trail follows the cursor to where this frame draws it.
 	if c.updateCursorTrail(dt) {
 		stillAnimating = true
 	}
 	return stillAnimating
+}
+
+// maxBorderStep keeps the gradient from visibly turning over an idle gap.
+const maxBorderStep = 0.05
+
+// advance moves every animation already in flight by dt seconds.
+func (c *Client) advance(dt float64) {
+	for _, p := range c.panes {
+		p.X.Advance(dt)
+		p.Y.Advance(dt)
+		p.W.Advance(dt)
+		p.H.Advance(dt)
+		p.Opacity.Advance(dt)
+		p.Scale.Advance(dt)
+		p.BorderFocus.Advance(dt)
+		p.PulseGlow.Advance(dt)
+		if p.RectSettled() {
+			p.raised = false
+		}
+		if p.PulseGlow.Done() && p.PulseGlow.Value() == 1 {
+			p.PulseGlow.Reconfigure(anim.Snappy, float64(c.cfg.Border.FocusPulseMs)/1000)
+			p.PulseGlow.SetTarget(0)
+		}
+	}
+	c.advanceSlide(dt)
+
+	// The border gradient turns only while frames are being drawn for some
+	// other reason. The spec's "~0% CPU when idle" is a hard requirement,
+	// and a purely cosmetic rotation is not worth keeping the display link
+	// alive for.
+	if rotation := c.cfg.Border.RotationSeconds; rotation > 0 {
+		c.borderAngle = math.Mod(c.borderAngle+min(dt, maxBorderStep)*2*math.Pi/rotation, 2*math.Pi)
+	}
 }
 
 // parsePanes feeds each pane's queued bytes into its terminal emulator
@@ -162,45 +179,47 @@ func (c *Client) parsePanes(budget time.Duration) time.Duration {
 	return time.Since(start)
 }
 
-// settleResizes implements the spec's animation/resize rule: keep the
-// terminal at its old cols x rows while animating, and only send one
-// Resize once the pane's rect animation has fully settled.
-func (c *Client) settleResizes() {
+// fitTerminals resizes each terminal, its texture and its PTY to where the
+// pane is heading, so the program inside redraws once, at the start of a
+// layout change, and never while it is moving. It reports whether a
+// resize had to wait for ptyResizeInterval, in which case it needs
+// another frame.
+func (c *Client) fitTerminals(now time.Time) (waiting bool) {
 	for _, p := range c.panes {
-		if !p.RectSettled() {
+		if p.closing || p.departing {
 			continue
 		}
-		pad := 2 * c.cfg.Font.InnerPadding * c.scale
-		cols, rows := p.TargetCellSize(pad, pad)
+		cols, rows := c.cellsFor(p.W.Target(), p.H.Target())
 		if cols == p.Cols && rows == p.Rows {
 			continue
 		}
+		if now.Sub(p.lastResizeAt) < ptyResizeInterval {
+			waiting = true
+			continue
+		}
+		p.lastResizeAt = now
 		p.Cols, p.Rows = cols, rows
 		p.Term.Resize(cols, rows)
 		p.Texture.Resize(cols, rows)
 		p.Dirty = true
 		pw, ph := p.Texture.CellSize()
 		if err := c.conn.Resize(p.ID, cols, rows, int(pw*float64(cols)), int(ph*float64(rows))); err != nil {
-			_ = err // best-effort; a dropped resize just means a stale cols/rows until next settle
+			_ = err // the connection is gone; see handleDisconnect
 		}
 	}
+	return waiting
 }
 
-// reapClosedPanes finishes removing panes whose close-fade animation
-// has finished (see removePaneFromTree, which starts the fade and the
-// tree removal immediately, optimistically, without waiting on the
-// server's PaneExited).
-func (c *Client) reapClosedPanes() {
-	for id := range c.closing {
-		p, ok := c.panes[id]
-		if !ok {
-			delete(c.closing, id)
-			continue
-		}
-		if p.Opacity.Done() && p.Opacity.Value() <= 0.01 {
+// finishPanes drops closed panes and lands departed ones once they are
+// invisible.
+func (c *Client) finishPanes() {
+	for id, p := range c.panes {
+		switch {
+		case p.closing && p.faded():
 			p.Term.Close()
 			delete(c.panes, id)
-			delete(c.closing, id)
+		case p.departing && p.faded():
+			c.land(p)
 		}
 	}
 }

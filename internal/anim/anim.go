@@ -78,6 +78,13 @@ func (b Bezier) Value(t float64) float64 {
 	return bezierCoord(s, b.Y1, b.Y2)
 }
 
+// slope returns dy/dt at progress t.
+func (b Bezier) slope(t float64) float64 {
+	const h = 1e-3
+	lo, hi := max(t-h, 0), min(t+h, 1)
+	return (b.Value(hi) - b.Value(lo)) / (hi - lo)
+}
+
 // Named default curves, matching the spec's config examples.
 var (
 	Snappy = Bezier{0.23, 1.0, 0.32, 1.0} // ease-out quint
@@ -93,23 +100,53 @@ type Spring struct {
 	Mass      float64
 }
 
-// Step advances one semi-implicit Euler integration step and returns the
-// new value and velocity.
-func (s Spring) Step(value, velocity, target, dt float64) (newValue, newVelocity float64) {
+// params returns the oscillator's natural frequency and decay rate.
+func (s Spring) params() (omega0, gamma float64) {
 	mass := s.Mass
 	if mass <= 0 {
 		mass = 1
 	}
-	accel := (-s.Stiffness*(value-target) - s.Damping*velocity) / mass
-	newVelocity = velocity + accel*dt
-	newValue = value + newVelocity*dt
-	return
+	return math.Sqrt(max(s.Stiffness, 1e-4) / mass), max(s.Damping, 0) / (2 * mass)
 }
 
-// restVelocityEps/restValueEps decide when a spring is considered settled.
+// Step moves the spring dt seconds along its exact solution (the same
+// closed form as hyprutils' advanceSpring), so the curve does not depend
+// on how dt is divided into frames.
+func (s Spring) Step(value, velocity, target, dt float64) (newValue, newVelocity float64) {
+	if dt <= 0 {
+		return value, velocity
+	}
+	w0, g := s.params()
+	x := value - target
+
+	if math.Abs(g-w0) <= max(w0, 1)*1e-4 { // critically damped
+		e := math.Exp(-g * dt)
+		b := velocity + g*x
+		return target + e*(x+b*dt), e * (velocity - g*b*dt)
+	}
+	if g < w0 {
+		wd := math.Sqrt(w0*w0 - g*g)
+		e := math.Exp(-g * dt)
+		sin, cos := math.Sincos(wd * dt)
+		return target + e*(x*cos+(velocity+g*x)/wd*sin),
+			e * (velocity*cos - (g*velocity+w0*w0*x)/wd*sin)
+	}
+	root := math.Sqrt(g*g - w0*w0)
+	r1, r2 := -g+root, -g-root
+	a := (velocity - r2*x) / (r1 - r2)
+	b := x - a
+	e1, e2 := math.Exp(r1*dt), math.Exp(r2*dt)
+	return target + a*e1 + b*e2, a*r1*e1 + b*r2*e2
+}
+
 const (
-	restVelocityEps = 1e-3
-	restValueEps    = 1e-3
+	defaultRest = 1e-3
+	// maxSpringSeconds ends springs configured with next to no damping,
+	// which would otherwise keep the app rendering forever.
+	maxSpringSeconds = 10
+	// retargetRamp is the fraction of a bezier leg over which the new
+	// curve takes over from the velocity of the leg it interrupted.
+	retargetRamp = 0.25
 )
 
 type Mode int
@@ -119,114 +156,145 @@ const (
 	ModeSpring
 )
 
-// AnimatedValue holds one animated scalar (one component of a pane's
-// rect, opacity, scale, etc). Retargeting mid-flight starts the new leg
-// from the value's current position, never from where the previous
-// animation started, so interrupting a move never jumps.
-type AnimatedValue struct {
+type easing struct {
 	mode     Mode
 	curve    Bezier
 	duration float64 // seconds; bezier mode only
 	spring   Spring  // spring mode only
+}
+
+// AnimatedValue holds one animated scalar (one component of a pane's
+// rect, opacity, scale, etc). Retargeting mid-flight starts the new leg
+// from the value's current position and velocity, never from where the
+// previous animation started, so interrupting a move never jumps.
+type AnimatedValue struct {
+	easing        // of the leg in flight
+	next   easing // of the next leg, see Reconfigure
 
 	start, target, current float64
-	velocity               float64 // spring mode only
-	elapsed                float64 // bezier mode only
+	velocity               float64 // units per second
+	carry                  float64 // bezier mode: velocity inherited from an interrupted leg
+	elapsed                float64
 	done                   bool
+
+	rest   float64
+	lo, hi float64
+}
+
+func newValue(initial float64, e easing) *AnimatedValue {
+	return &AnimatedValue{
+		easing: e, next: e,
+		start: initial, target: initial, current: initial,
+		done: true,
+		rest: defaultRest,
+		lo:   math.Inf(-1), hi: math.Inf(1),
+	}
 }
 
 // NewBezier creates an AnimatedValue at rest at initial, using bezier+
 // duration easing.
 func NewBezier(initial float64, curve Bezier, durationSeconds float64) *AnimatedValue {
-	return &AnimatedValue{
-		mode:     ModeBezier,
-		curve:    curve,
-		duration: durationSeconds,
-		start:    initial,
-		target:   initial,
-		current:  initial,
-		done:     true,
-	}
+	return newValue(initial, easing{mode: ModeBezier, curve: curve, duration: durationSeconds})
 }
 
 // NewSpring creates an AnimatedValue at rest at initial, using spring
 // physics instead of bezier+duration.
 func NewSpring(initial float64, spring Spring) *AnimatedValue {
-	return &AnimatedValue{
-		mode:    ModeSpring,
-		spring:  spring,
-		start:   initial,
-		target:  initial,
-		current: initial,
-		done:    true,
-	}
+	return newValue(initial, easing{mode: ModeSpring, spring: spring})
 }
 
-// SetTarget retargets the animation. For bezier mode this restarts the
-// easing from the value's current live position over the full configured
-// duration. For spring mode the velocity is left untouched, so the spring
-// retargets naturally without any discontinuity.
+// Rest sets how close to its target, in the value's own unit, a spring
+// has to get before it stops. Pick the largest invisible difference: a
+// spring's tail costs frames for as long as it lasts.
+func (a *AnimatedValue) Rest(eps float64) *AnimatedValue {
+	a.rest = eps
+	return a
+}
+
+// Range bounds what Value reports, for properties like opacity where an
+// overshooting curve would be meaningless.
+func (a *AnimatedValue) Range(lo, hi float64) *AnimatedValue {
+	a.lo, a.hi = lo, hi
+	return a
+}
+
+// SetTarget retargets the animation from the value's current position,
+// carrying its velocity into the new leg. Setting the target it already
+// has leaves the leg in flight alone.
 func (a *AnimatedValue) SetTarget(target float64) {
 	if target == a.target {
 		return
 	}
+	a.easing = a.next
+	a.start = a.current
 	a.target = target
-	switch a.mode {
-	case ModeBezier:
-		a.start = a.current
-		a.elapsed = 0
-	case ModeSpring:
-		// Nothing else to do: velocity carries over.
-	}
+	a.elapsed = 0
+	a.carry = a.velocity
 	a.done = false
 }
 
 // Advance steps the animation forward by dt seconds.
 func (a *AnimatedValue) Advance(dt float64) {
-	if a.done {
+	if a.done || dt <= 0 {
 		return
 	}
+	a.elapsed += dt
 	switch a.mode {
 	case ModeBezier:
-		a.elapsed += dt
-		if a.duration <= 0 || a.elapsed >= a.duration {
-			a.current = a.target
-			a.done = true
+		if a.elapsed >= a.duration {
+			a.settle()
 			return
 		}
-		t := a.elapsed / a.duration
-		p := a.curve.Value(t)
-		a.current = a.start + (a.target-a.start)*p
+		a.advanceBezier()
 	case ModeSpring:
 		a.current, a.velocity = a.spring.Step(a.current, a.velocity, a.target, dt)
-		if math.Abs(a.current-a.target) < restValueEps && math.Abs(a.velocity) < restVelocityEps {
-			a.current = a.target
-			a.velocity = 0
-			a.done = true
+		w0, _ := a.spring.params()
+		atRest := math.Abs(a.current-a.target) < a.rest && math.Abs(a.velocity) < a.rest*w0
+		if atRest || a.elapsed > maxSpringSeconds {
+			a.settle()
 		}
 	}
 }
 
+func (a *AnimatedValue) advanceBezier() {
+	u := a.elapsed / a.duration
+	delta := a.target - a.start
+	p, dp := a.curve.Value(u), a.curve.slope(u)
+	if a.carry == 0 {
+		a.current = a.start + delta*p
+		a.velocity = delta * dp / a.duration
+		return
+	}
+	// Coast on the inherited velocity while the new curve fades in, so
+	// there is no kink at the moment of interruption.
+	ramp, dramp := 1.0, 0.0
+	if r := u / retargetRamp; r < 1 {
+		ramp, dramp = r*r*(3-2*r), 6*r*(1-r)/retargetRamp
+	}
+	q := 1 - u
+	a.current = a.start + delta*p*ramp + a.carry*a.elapsed*q*q*q
+	a.velocity = delta*(dp*ramp+p*dramp)/a.duration + a.carry*q*q*(1-4*u)
+}
+
+func (a *AnimatedValue) settle() { a.Jump(a.target) }
+
 // Reconfigure switches this value to bezier+duration easing for its
-// *next* SetTarget call, without touching its current value. Panes
-// reuse one persistent AnimatedValue per property (X, Y, W, H, ...)
-// across many different events (open, swap, resize, ...), each with
-// its own configured curve/duration, so the curve must be switchable
+// *next* leg, without disturbing one in flight. Panes reuse one
+// persistent AnimatedValue per property (X, Y, W, H, ...) across many
+// different events (open, swap, resize, ...), each with its own
+// configured curve/duration, so the curve must be switchable
 // independently of retargeting.
 func (a *AnimatedValue) Reconfigure(curve Bezier, durationSeconds float64) {
-	a.mode = ModeBezier
-	a.curve = curve
-	a.duration = durationSeconds
+	a.next = easing{mode: ModeBezier, curve: curve, duration: durationSeconds}
 }
 
 // ReconfigureSpring switches this value to spring easing for its next
-// SetTarget call. See Reconfigure.
+// leg. See Reconfigure.
 func (a *AnimatedValue) ReconfigureSpring(spring Spring) {
-	a.mode = ModeSpring
-	a.spring = spring
+	a.next = easing{mode: ModeSpring, spring: spring}
 }
 
-func (a *AnimatedValue) Value() float64  { return a.current }
+func (a *AnimatedValue) Value() float64  { return min(max(a.current, a.lo), a.hi) }
 func (a *AnimatedValue) Target() float64 { return a.target }
 func (a *AnimatedValue) Done() bool      { return a.done }
 
@@ -238,6 +306,7 @@ func (a *AnimatedValue) Jump(value float64) {
 	a.target = value
 	a.current = value
 	a.velocity = 0
+	a.carry = 0
 	a.elapsed = 0
 	a.done = true
 }

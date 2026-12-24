@@ -220,6 +220,40 @@ func TestFindNeighborDirectional(t *testing.T) {
 	}
 }
 
+func TestRectsAreWholePixels(t *testing.T) {
+	var root *Node = NewLeaf(1)
+	bounds := Rect{W: 2561, H: 1597}
+	for id := uint32(2); id <= 7; id++ {
+		root, _ = Split(root, id-1, id, ComputeRects(root, bounds, 12)[id-1])
+	}
+	for id, r := range ComputeRects(root, bounds, 12) {
+		for _, v := range []float64{r.X, r.Y, r.W, r.H} {
+			if v != math.Trunc(v) {
+				t.Errorf("pane %d rect %+v is not on whole pixels", id, r)
+			}
+		}
+	}
+	rects := ComputeRects(root, bounds, 12)
+	if gap := rects[2].X - (rects[1].X + rects[1].W); gap != 12 {
+		t.Errorf("gap = %v, want 12", gap)
+	}
+}
+
+func TestSibling(t *testing.T) {
+	// (1 | (2 / 3))
+	inner := &Node{Orientation: Horizontal, Ratio: 0.5, First: NewLeaf(2), Second: NewLeaf(3)}
+	root := &Node{Orientation: Vertical, Ratio: 0.5, First: NewLeaf(1), Second: inner}
+	if got := Sibling(root, 3); got == nil || got.PaneID != 2 {
+		t.Errorf("sibling of 3 = %+v, want leaf 2", got)
+	}
+	if got := Leaves(Sibling(root, 1)); len(got) != 2 || got[0] != 2 || got[1] != 3 {
+		t.Errorf("sibling leaves of 1 = %v, want [2 3]", got)
+	}
+	if Sibling(NewLeaf(1), 1) != nil {
+		t.Error("a lone pane has no sibling")
+	}
+}
+
 func leafIDs(n *Node) map[uint32]bool {
 	out := map[uint32]bool{}
 	var walk func(*Node)

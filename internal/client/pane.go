@@ -8,6 +8,7 @@ import (
 	"bloo/internal/anim"
 	"bloo/internal/config"
 	"bloo/internal/input"
+	"bloo/internal/layout"
 	"bloo/internal/render"
 	"bloo/internal/vt"
 )
@@ -22,11 +23,10 @@ type Pane struct {
 	Term    vt.Terminal
 	Texture *render.PaneTexture
 
-	// Cols/Rows is the terminal's *actual* size right now. Per spec,
-	// this is deliberately kept stale during an animation (resized only
-	// once the animation settles) to avoid reflowing the shell on every
-	// frame.
-	Cols, Rows int
+	// Cols/Rows is the terminal's size. It is set once to the final size
+	// as a layout change starts, not on every frame of it.
+	Cols, Rows   int
+	lastResizeAt time.Time
 
 	X, Y, W, H *anim.AnimatedValue
 	Opacity    *anim.AnimatedValue
@@ -49,12 +49,18 @@ type Pane struct {
 
 	title string
 
-	pendingResize     bool
-	lastRectSettledAt time.Time
+	// closing panes are frozen snapshots on their way out: no input,
+	// output, focus or resizes, and no longer part of any layout.
+	closing bool
+	// departing panes are fading out before they reappear on another
+	// workspace. Workspace is still the one they are leaving.
+	departing bool
+	// raised panes are zooming in or out and paint above their neighbours.
+	raised bool
 
 	// inbox holds PTY output queued by the socket-reader goroutine
 	// (ServerConn.readLoop). It is only ever drained on the main
-	// goroutine (see Client.drainPaneOutput), since the terminal
+	// goroutine (see Client.parsePanes), since the terminal
 	// emulator is not thread-safe and must only be touched from one
 	// goroutine, per spec.
 	inboxMu sync.Mutex
@@ -83,6 +89,13 @@ func (p *Pane) takeInbox() []byte {
 	return data
 }
 
+// How far from its target a spring may stop without anyone noticing.
+const (
+	rectRest  = 0.25       // physical pixels
+	scaleRest = 0.0002     // about a quarter pixel at the edges of a large pane
+	alphaRest = 0.5 / 0xff // half a colour level
+)
+
 // NewPane constructs a pane and starts its query-reply drain goroutine.
 // sendInput is called (from that goroutine, never the main goroutine)
 // with bytes the emulator synthesized in response to a query the
@@ -95,18 +108,19 @@ func (p *Pane) takeInbox() []byte {
 func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render.Atlas, x, y, w, h float64, cfg *config.Config, scale float64, sendInput func([]byte)) *Pane {
 	term := vt.NewGhosttyTerminal(cols, rows)
 	term.SetDefaultColors(parseHexColor(cfg.Colors.Background), parseHexColor(cfg.Colors.Foreground))
-	padding, lineThickness, backgroundOpacity := paneTextureMetrics(cfg, scale)
+	term.SetPalette(parsePalette(cfg.Colors.Palette))
+	padding, lineThickness := paneTextureMetrics(cfg, scale)
 	p := &Pane{
 		ID: id, Workspace: workspace, Cwd: cwd,
 		Term:    term,
-		Texture: render.NewPaneTexture(atlas, cols, rows, parseHexColor(cfg.Colors.Foreground), parseHexColor(cfg.Colors.Background), padding, lineThickness, backgroundOpacity),
+		Texture: render.NewPaneTexture(atlas, cols, rows, parseHexColor(cfg.Colors.Foreground), parseHexColor(cfg.Colors.Background), padding, lineThickness),
 		Cols:    cols, Rows: rows,
-		X: anim.NewBezier(x, anim.Snappy, 0), Y: anim.NewBezier(y, anim.Snappy, 0),
-		W: anim.NewBezier(w, anim.Snappy, 0), H: anim.NewBezier(h, anim.Snappy, 0),
-		Opacity:     anim.NewBezier(1, anim.Snappy, 0),
-		Scale:       anim.NewBezier(1, anim.Snappy, 0),
-		BorderFocus: anim.NewBezier(0, anim.Snappy, 0),
-		PulseGlow:   anim.NewBezier(0, anim.Snappy, 0),
+		X: anim.NewBezier(x, anim.Snappy, 0).Rest(rectRest), Y: anim.NewBezier(y, anim.Snappy, 0).Rest(rectRest),
+		W: anim.NewBezier(w, anim.Snappy, 0).Rest(rectRest), H: anim.NewBezier(h, anim.Snappy, 0).Rest(rectRest),
+		Opacity:     anim.NewBezier(1, anim.Snappy, 0).Rest(alphaRest).Range(0, 1),
+		Scale:       anim.NewBezier(1, anim.Snappy, 0).Rest(scaleRest),
+		BorderFocus: anim.NewBezier(0, anim.Snappy, 0).Rest(alphaRest).Range(0, 1),
+		PulseGlow:   anim.NewBezier(0, anim.Snappy, 0).Rest(alphaRest).Range(0, 1),
 		Dirty:       true,
 	}
 	term.SetCallbacks(vt.Callbacks{
@@ -126,8 +140,8 @@ func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render
 // config dimension is scaled exactly once, here — both NewPane and
 // Client.rescale (which rebuilds every pane's texture when the scale
 // changes) go through this one place.
-func paneTextureMetrics(cfg *config.Config, scale float64) (padding, lineThickness, backgroundOpacity float64) {
-	return cfg.Font.InnerPadding * scale, math.Max(math.Round(scale), 1), cfg.Colors.BackgroundOpacity
+func paneTextureMetrics(cfg *config.Config, scale float64) (padding, lineThickness float64) {
+	return cfg.Font.InnerPadding * scale, math.Max(math.Round(scale), 1)
 }
 
 // drainQueryReplies runs for the pane's whole lifetime, exiting once
@@ -168,21 +182,23 @@ func (p *Pane) Feed(data []byte) {
 	p.Dirty = true
 }
 
-// RectSettled reports whether the pane's position/size animation has
-// fully settled (used to decide when it's safe to resize the PTY).
+func (p *Pane) jumpRect(r layout.Rect) {
+	p.X.Jump(r.X)
+	p.Y.Jump(r.Y)
+	p.W.Jump(r.W)
+	p.H.Jump(r.H)
+}
+
+// RectSettled reports whether the pane has finished gliding.
 func (p *Pane) RectSettled() bool {
 	return p.W.Done() && p.H.Done() && p.X.Done() && p.Y.Done()
 }
 
-// TargetCellSize computes cols/rows for the pane's *target* rect (i.e.
-// its final size once the animation settles), using the texture's cell
-// size. Resize should only be sent once RectSettled is true and this
-// differs from Cols/Rows.
-func (p *Pane) TargetCellSize(gapPaddingW, gapPaddingH float64) (cols, rows int) {
-	cw, ch := p.Texture.CellSize()
-	w := p.W.Target() - gapPaddingW
-	h := p.H.Target() - gapPaddingH
-	cols = max(int(w/cw), 1)
-	rows = max(int(h/ch), 1)
-	return
+func (p *Pane) moving() bool {
+	return !p.RectSettled() || !p.Opacity.Done() || !p.Scale.Done() || !p.BorderFocus.Done() || !p.PulseGlow.Done()
+}
+
+// faded reports whether a pane on its way out is finished with it.
+func (p *Pane) faded() bool {
+	return p.Opacity.Done() && p.Scale.Done() && p.Opacity.Value() == 0
 }
