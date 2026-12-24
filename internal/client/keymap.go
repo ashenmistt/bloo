@@ -5,6 +5,8 @@ import (
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
+
+	"bloo/internal/config"
 )
 
 type Action int
@@ -77,10 +79,16 @@ const (
 // what each Action does.
 type Dispatcher struct {
 	repeats map[Action]*repeatState
+	// chords is this Dispatcher's live bind table: defaultChords with
+	// any cfg.Keybinds overrides from config applied on top (see
+	// mergeKeybinds in keymap_config.go). An action can have more than
+	// one chord (e.g. ActionFocusLeft fires on both plain and
+	// Cmd+Shift+H), which is why this isn't just map[Action]chord.
+	chords map[Action][]chord
 }
 
-func NewDispatcher() *Dispatcher {
-	return &Dispatcher{repeats: make(map[Action]*repeatState)}
+func NewDispatcher(cfg *config.Config) *Dispatcher {
+	return &Dispatcher{repeats: make(map[Action]*repeatState), chords: mergeKeybinds(cfg)}
 }
 
 type chord struct {
@@ -89,27 +97,39 @@ type chord struct {
 	repeatable  bool
 }
 
-var defaultChords = map[Action]chord{
-	ActionNewPane:    {key: ebiten.KeyEnter, repeatable: true},
-	ActionClosePane:  {key: ebiten.KeyW},
-	ActionFocusLeft:  {key: ebiten.KeyH},
-	ActionFocusDown:  {key: ebiten.KeyJ},
-	ActionFocusUp:    {key: ebiten.KeyK},
-	ActionFocusRight: {key: ebiten.KeyL},
-	ActionSwapLeft:   {key: ebiten.KeyH, shift: true},
-	ActionSwapDown:   {key: ebiten.KeyJ, shift: true},
-	ActionSwapUp:     {key: ebiten.KeyK, shift: true},
-	ActionSwapRight:  {key: ebiten.KeyL, shift: true},
-	ActionGrowLeft:   {key: ebiten.KeyH, ctrl: true, repeatable: true},
-	ActionGrowDown:   {key: ebiten.KeyJ, ctrl: true, repeatable: true},
-	ActionGrowUp:     {key: ebiten.KeyK, ctrl: true, repeatable: true},
-	ActionGrowRight:  {key: ebiten.KeyL, ctrl: true, repeatable: true},
-	ActionToggleZoom: {key: ebiten.KeyF},
-	ActionCopy:       {key: ebiten.KeyC},
-	ActionPaste:      {key: ebiten.KeyV},
-	ActionDetach:     {key: ebiten.KeyD},
-	ActionToggleHUD:  {key: ebiten.KeyP, shift: true},
-	ActionQuit:       {key: ebiten.KeyQ},
+// defaultChords is Bloo's built-in bind table. Config overrides
+// (mergeKeybinds, keymap_config.go) replace an action's whole alias list
+// with a single user-specified chord, so this is the only place
+// aliases/defaults need to be kept consistent.
+//
+// ActionQuit intentionally has no chord here: per spec, Quit lives only
+// in the native app menu now (see cmd/bloo's menu setup) with no
+// keyboard shortcut — Cmd+Q is ActionClosePane's second alias instead.
+// ActionSwapLeft/Down/Up/Right moved from plain Cmd+Shift+H/J/K/L
+// (pre-this-change) to Cmd+Ctrl+Shift+H/J/K/L, because Cmd+Shift+H/J/K/L
+// is now spoken for by focus-by-position (ActionFocusLeft/etc's second
+// alias) — the same relationship Grow already has to the plain
+// Cmd+H/J/K/L focus binding, just with Shift added on top.
+var defaultChords = map[Action][]chord{
+	ActionNewPane:    {{key: ebiten.KeyEnter, repeatable: true}},
+	ActionClosePane:  {{key: ebiten.KeyW}, {key: ebiten.KeyQ}},
+	ActionFocusLeft:  {{key: ebiten.KeyH}, {key: ebiten.KeyH, shift: true}},
+	ActionFocusDown:  {{key: ebiten.KeyJ}, {key: ebiten.KeyJ, shift: true}},
+	ActionFocusUp:    {{key: ebiten.KeyK}, {key: ebiten.KeyK, shift: true}},
+	ActionFocusRight: {{key: ebiten.KeyL}, {key: ebiten.KeyL, shift: true}},
+	ActionSwapLeft:   {{key: ebiten.KeyH, shift: true, ctrl: true}},
+	ActionSwapDown:   {{key: ebiten.KeyJ, shift: true, ctrl: true}},
+	ActionSwapUp:     {{key: ebiten.KeyK, shift: true, ctrl: true}},
+	ActionSwapRight:  {{key: ebiten.KeyL, shift: true, ctrl: true}},
+	ActionGrowLeft:   {{key: ebiten.KeyH, ctrl: true, repeatable: true}},
+	ActionGrowDown:   {{key: ebiten.KeyJ, ctrl: true, repeatable: true}},
+	ActionGrowUp:     {{key: ebiten.KeyK, ctrl: true, repeatable: true}},
+	ActionGrowRight:  {{key: ebiten.KeyL, ctrl: true, repeatable: true}},
+	ActionToggleZoom: {{key: ebiten.KeyF}},
+	ActionCopy:       {{key: ebiten.KeyC}},
+	ActionPaste:      {{key: ebiten.KeyV}},
+	ActionDetach:     {{key: ebiten.KeyD}},
+	ActionToggleHUD:  {{key: ebiten.KeyP, shift: true}},
 }
 
 var arrowEquivalents = map[ebiten.Key]ebiten.Key{
@@ -135,22 +155,41 @@ func (d *Dispatcher) Poll(now time.Time) []Action {
 
 	var actions []Action
 
-	for action, ch := range defaultChords {
-		if ch.shift != shift || ch.ctrl != ctrl {
-			continue
+	// An action can have more than one chord (aliases distinguished by
+	// modifier, e.g. Focus's plain vs Cmd+Shift variant, or by key, e.g.
+	// Close's W and Q); scan every alias whose modifiers match, and fire
+	// (hence record the action) at most once per action per frame even
+	// if more than one alias happens to match. This is only safe because
+	// no action both has multiple aliases and is repeatable — see
+	// defaultChords — otherwise d.repeats (keyed by Action, not by
+	// which specific chord fired it) could get confused between aliases.
+	for action, chords := range d.chords {
+		fired := false
+		for _, ch := range chords {
+			if ch.shift != shift || ch.ctrl != ctrl {
+				continue
+			}
+			if d.fire(action, ch.key, ch.repeatable, now) {
+				fired = true
+				break
+			}
 		}
-		if d.fire(action, ch.key, ch.repeatable, now) {
+		if fired {
 			actions = append(actions, action)
 		}
 	}
 	// Arrow keys mirror H/J/K/L for focus movement (no shift/ctrl combos
-	// needed for arrows per the spec table).
+	// needed for arrows per the spec table) — specifically each action's
+	// plain (no-modifier) chord, ignoring any shift/ctrl alias.
 	if !shift && !ctrl {
 		for arrow, hjkl := range arrowEquivalents {
 			if inpututil.IsKeyJustPressed(arrow) {
-				for action, ch := range defaultChords {
-					if ch.key == hjkl && !ch.shift && !ch.ctrl {
-						actions = append(actions, action)
+				for action, chords := range d.chords {
+					for _, ch := range chords {
+						if ch.key == hjkl && !ch.shift && !ch.ctrl {
+							actions = append(actions, action)
+							break
+						}
 					}
 				}
 			}
