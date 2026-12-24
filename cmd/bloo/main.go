@@ -24,6 +24,13 @@ import (
 type game struct {
 	client *client.Client
 
+	// scale is the current device (Retina) scale factor, set every frame
+	// from LayoutF. CursorPosition() reports in this same scaled/
+	// physical coordinate space (see LayoutF's doc comment), so anything
+	// here that mixes mouse input with a logical-unit API (WindowPosition,
+	// the dragRegionHeight constant) must convert through it explicitly.
+	scale float64
+
 	monitor      *hud.Monitor
 	hudVisible   bool
 	lastFrameAt  time.Time
@@ -54,7 +61,7 @@ func (g *game) pollWindowDrag() {
 	cx, cy := ebiten.CursorPosition()
 
 	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
-		if cy < dragRegionHeight {
+		if cy < g.scaledDragRegionHeight() {
 			g.dragging = true
 		}
 	}
@@ -65,11 +72,31 @@ func (g *game) pollWindowDrag() {
 	if g.dragging && ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft) {
 		dx, dy := cx-g.lastCursorX, cy-g.lastCursorY
 		if dx != 0 || dy != 0 {
+			// CursorPosition is physical pixels (see LayoutF), but
+			// WindowPosition/SetWindowPosition are always
+			// device-independent points — convert the delta back before
+			// adding it, or the window would drift at twice the mouse's
+			// speed on a 2x Retina display.
+			scale := g.scale
+			if scale <= 0 {
+				scale = 1
+			}
 			wx, wy := ebiten.WindowPosition()
-			ebiten.SetWindowPosition(wx+dx, wy+dy)
+			ebiten.SetWindowPosition(wx+int(float64(dx)/scale), wy+int(float64(dy)/scale))
 		}
 	}
 	g.lastCursorX, g.lastCursorY = cx, cy
+}
+
+// scaledDragRegionHeight converts dragRegionHeight (a logical/point
+// constant) into the physical-pixel space ebiten.CursorPosition reports
+// in once LayoutF is in effect.
+func (g *game) scaledDragRegionHeight() int {
+	scale := g.scale
+	if scale <= 0 {
+		scale = 1
+	}
+	return int(dragRegionHeight * scale)
 }
 
 func newGame(cl *client.Client, perfLogPath string) *game {
@@ -179,7 +206,7 @@ func (g *game) Draw(screen *ebiten.Image) {
 	if g.hudVisible || g.csvLogger != nil {
 		stats := g.monitor.Snapshot(ebiten.ActualFPS(), ebiten.ActualFPS())
 		if g.hudVisible {
-			drawHUD(screen, stats, g.idle)
+			g.drawHUD(screen, stats, g.idle)
 		}
 		if g.csvLogger != nil {
 			_ = g.csvLogger.WriteRow(stats)
@@ -194,9 +221,36 @@ func (g *game) Draw(screen *ebiten.Image) {
 
 var debugStderrLog = false
 
+// Layout is required by the ebiten.Game interface, but is never actually
+// called: implementing LayoutFer below makes Ebitengine call LayoutF
+// instead (see its doc comment in run.go). Kept only so *game still
+// satisfies ebiten.Game.
 func (g *game) Layout(outsideWidth, outsideHeight int) (int, int) {
-	g.client.Resize(float64(outsideWidth), float64(outsideHeight))
 	return outsideWidth, outsideHeight
+}
+
+// LayoutF returns Bloo's logical screen size in *physical* pixels
+// (outsideWidth/outsideHeight, Ebitengine's device-independent window
+// size, multiplied by the monitor's device scale factor) rather than
+// passing the device-independent size straight through. That's the
+// whole fix for "text looks soft/jagged on Retina": with a plain
+// Layout returning outsideWidth/outsideHeight unchanged, Bloo's own
+// Draw(screen) — and everything in it, the glyph atlas included —
+// only ever worked in 1x logical pixels, and Ebitengine's own
+// final-screen compositor (gameforui.go) then nearest-neighbor-scaled
+// that whole 1x image up to the real framebuffer. Rendering at the
+// physical size from the start means there's no upscale step left to
+// blur anything.
+//
+// Client.Resize (via Client.rescale) reacts to a scale change by
+// rebuilding the glyph atlas at Font.Size*scale and every pane's
+// texture — see its doc comment.
+func (g *game) LayoutF(outsideWidth, outsideHeight float64) (float64, float64) {
+	scale := ebiten.Monitor().DeviceScaleFactor()
+	g.scale = scale
+	w, h := outsideWidth*scale, outsideHeight*scale
+	g.client.Resize(w, h, scale)
+	return w, h
 }
 
 // pollMouse implements "click focuses a pane ... the scroll wheel
@@ -216,7 +270,7 @@ func (g *game) pollMouse() {
 		Alt:   ebiten.IsKeyPressed(ebiten.KeyAlt),
 	}
 
-	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) && y >= dragRegionHeight {
+	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) && y >= g.scaledDragRegionHeight() {
 		if !g.client.SendMouseEvent(input.MousePress, input.MouseLeft, fx, fy, mods) {
 			g.client.FocusAt(fx, fy)
 		}
@@ -242,7 +296,14 @@ func isCmdShiftPJustPressed() bool {
 	return cmd && shift && inpututil.IsKeyJustPressed(ebiten.KeyP)
 }
 
-func drawHUD(screen *ebiten.Image, st hud.Stats, idle bool) {
+// drawHUD's position is scaled by g.scale so it sits a consistent
+// physical distance from the corner at any device scale, like every
+// other pixel dimension in the renderer; ebitenutil.DebugPrintAt's font
+// itself is a fixed bitmap size Ebitengine doesn't expose a scale knob
+// for, so at higher device scales this debug-only overlay reads
+// relatively small — a deliberate simplification, not a bug, since it's
+// not the terminal content the rest of this scale work is about.
+func (g *game) drawHUD(screen *ebiten.Image, st hud.Stats, idle bool) {
 	status := "animating"
 	if idle {
 		status = "idle"
@@ -255,7 +316,11 @@ func drawHUD(screen *ebiten.Image, st hud.Stats, idle bool) {
 		msF(st.ParseTime), msF(st.RenderTime),
 		st.MemAllocMB, msF(st.GCPauseP99),
 	)
-	ebitenutil.DebugPrintAt(screen, text, 16, 16)
+	scale := g.scale
+	if scale <= 0 {
+		scale = 1
+	}
+	ebitenutil.DebugPrintAt(screen, text, int(16*scale), int(16*scale))
 }
 
 func msF(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }

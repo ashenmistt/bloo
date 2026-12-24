@@ -171,7 +171,7 @@ func (c *Client) settleResizes() {
 		if !p.RectSettled() {
 			continue
 		}
-		pad := 2 * c.cfg.Font.InnerPadding
+		pad := 2 * c.cfg.Font.InnerPadding * c.scale
 		cols, rows := p.TargetCellSize(pad, pad)
 		if cols == p.Cols && rows == p.Rows {
 			continue

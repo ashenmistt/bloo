@@ -2,6 +2,7 @@ package client
 
 import (
 	"image/color"
+	"math"
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -60,7 +61,7 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 		focus := p.BorderFocus.Value()
 		brightness := lerpF(c.cfg.Border.UnfocusedBrightness, 1.0, focus)
 		saturation := lerpF(c.cfg.Border.UnfocusedSaturation, 1.0, focus)
-		borderWidth := lerpF(c.cfg.Border.UnfocusedWidth, c.cfg.Border.FocusedWidth, focus)
+		borderWidth := lerpF(c.cfg.Border.UnfocusedWidth*c.scale, c.cfg.Border.FocusedWidth*c.scale, focus)
 		// Steady glow while focused, plus a brief flare that decays
 		// just after a focus change (PulseGlow jumps to 1 and eases
 		// back to 0 — see setFocus).
@@ -72,7 +73,7 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 			Y:               p.Y.Value(),
 			W:               p.W.Value(),
 			H:               p.H.Value(),
-			CornerRadius:    c.cfg.Border.CornerRadius,
+			CornerRadius:    c.cfg.Border.CornerRadius * c.scale,
 			BorderWidth:     borderWidth,
 			UnfocusedColor:  colorToFloats(unfocusedColor),
 			GradientColorA:  colorToFloats(gradA),
@@ -85,8 +86,9 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 			Saturation:      saturation,
 			Opacity:         p.Opacity.Value() * c.cfg.Colors.PaneOpacity,
 			ShadowColor:     shadowColor,
-			ShadowRadius:    c.cfg.Border.ShadowRadius,
-			ShadowOffsetY:   c.cfg.Border.ShadowOffsetY,
+			ShadowRadius:    c.cfg.Border.ShadowRadius * c.scale,
+			ShadowOffsetY:   c.cfg.Border.ShadowOffsetY * c.scale,
+			DeviceScale:     c.scale,
 		})
 
 		if id == c.focused && !p.Term.CursorHidden() {
@@ -125,15 +127,21 @@ func (c *Client) drawCursor(screen *ebiten.Image, p *Pane, xOffset float64) {
 	cw, ch := p.Texture.CellSize()
 	cx := p.X.Value() + xOffset + p.CursorX.Value()
 	cy := p.Y.Value() + p.CursorY.Value()
+	// A fixed "2" was a 2-physical-pixel-wide stroke on a standard-DPI
+	// display but a relatively hairline-thin one once everything else
+	// renders at native Retina resolution; scale and snap it to a whole
+	// pixel like every other stroke width in this renderer.
+	strokeW := float32(math.Max(math.Round(2*c.scale), 1))
 
 	style, _ := p.Term.CursorStyle()
 	clr := parseHexColor(c.cfg.Border.FocusedColor)
 
 	switch style {
 	case vt.CursorUnderline:
-		vector.StrokeLine(screen, float32(cx), float32(cy+ch-2), float32(cx+cw), float32(cy+ch-2), 2, clr, false)
+		y := float32(cy) + float32(ch) - strokeW
+		vector.StrokeLine(screen, float32(cx), y, float32(cx+cw), y, strokeW, clr, false)
 	case vt.CursorBar:
-		vector.StrokeLine(screen, float32(cx), float32(cy), float32(cx), float32(cy+ch), 2, clr, false)
+		vector.StrokeLine(screen, float32(cx), float32(cy), float32(cx), float32(cy+ch), strokeW, clr, false)
 	default: // CursorBlock
 		var cs ebiten.ColorScale
 		cs.ScaleWithColor(clr)

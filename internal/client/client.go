@@ -2,6 +2,7 @@ package client
 
 import (
 	"log"
+	"math"
 	"os"
 	"sync"
 	"time"
@@ -67,6 +68,13 @@ type Client struct {
 	focused          uint32
 
 	winW, winH float64
+	// scale is the current device (Retina) scale factor; winW/winH and
+	// every pane rect/pixel dimension below are in physical pixels, not
+	// device-independent points — see Resize and rescale. Starts at 0,
+	// an impossible real scale factor, so the very first Resize call
+	// always runs rescale and builds the atlas at the real scale instead
+	// of a 1x placeholder.
+	scale float64
 
 	dispatcher *Dispatcher
 	pending    []pendingSplit
@@ -92,6 +100,10 @@ type Client struct {
 }
 
 func New(cfg *config.Config, socketPath, sessionName string) (*Client, error) {
+	// A 1x placeholder: the real device scale factor isn't known until
+	// the window exists. Ebitengine guarantees Layout/LayoutF runs
+	// before the first Update or Draw, so this is rebuilt at the real
+	// physical size (see rescale) before anything is ever drawn with it.
 	atlas, err := render.NewAtlas(cfg.Font.Size, cfg.Font.LineHeight)
 	if err != nil {
 		return nil, err
@@ -173,7 +185,7 @@ func (c *Client) handleAttachOk(ok proto.AttachOk) {
 	for _, info := range ok.Panes {
 		rect := c.defaultRectFor(info.Workspace)
 		id := info.ID
-		p := NewPane(info.ID, info.Workspace, info.Cwd, info.Cols, info.Rows, c.atlas, rect.X, rect.Y, rect.W, rect.H, c.cfg,
+		p := NewPane(info.ID, info.Workspace, info.Cwd, info.Cols, info.Rows, c.atlas, rect.X, rect.Y, rect.W, rect.H, c.cfg, c.scale,
 			func(b []byte) { c.conn.Input(id, b) })
 		// Restored panes should appear instantly where the saved
 		// layout puts them, not animate in.
@@ -251,7 +263,7 @@ func (c *Client) handlePaneCreated(id uint32) {
 
 	cols, rows := c.cellsForNewPane(ps.workspace)
 	rect := c.defaultRectFor(ps.workspace)
-	p := NewPane(id, ps.workspace, ps.cwd, cols, rows, c.atlas, rect.X, rect.Y, rect.W, rect.H, c.cfg,
+	p := NewPane(id, ps.workspace, ps.cwd, cols, rows, c.atlas, rect.X, rect.Y, rect.W, rect.H, c.cfg, c.scale,
 		func(b []byte) { c.conn.Input(id, b) })
 	c.panes[id] = p
 
@@ -259,7 +271,7 @@ func (c *Client) handlePaneCreated(id uint32) {
 	if tree == nil {
 		c.workspaces[ps.workspace] = layout.NewLeaf(id)
 	} else if ps.targetPaneID != 0 {
-		rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner)
+		rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
 		targetRect := rects[ps.targetPaneID]
 		newTree, err := layout.Split(tree, ps.targetPaneID, id, layoutRect(targetRect))
 		if err != nil {
@@ -368,7 +380,7 @@ func (c *Client) ActionFocusDir(dir layout.Direction) {
 	if tree == nil || c.focused == 0 {
 		return
 	}
-	rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner)
+	rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
 	if next, ok := layout.FindNeighbor(rects, c.focused, dir); ok {
 		c.setFocus(next)
 	}
@@ -399,7 +411,7 @@ func (c *Client) ActionSwapDir(dir layout.Direction) {
 	if tree == nil || c.focused == 0 {
 		return
 	}
-	rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner)
+	rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
 	other, ok := layout.FindNeighbor(rects, c.focused, dir)
 	if !ok {
 		return
@@ -480,7 +492,7 @@ func (c *Client) ActionMoveToWorkspace(n int) {
 	if c.workspaces[n] == nil {
 		c.workspaces[n] = layout.NewLeaf(id)
 	} else {
-		rects := layout.ComputeRects(c.workspaces[n], c.workspaceBounds(), c.cfg.Gaps.Inner)
+		rects := layout.ComputeRects(c.workspaces[n], c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
 		var anyID uint32
 		for pid := range rects {
 			anyID = pid
@@ -548,10 +560,10 @@ func (c *Client) workspaceBounds() layout.Rect {
 }
 
 func (c *Client) defaultRectFor(ws int) layout.Rect {
-	rects := layout.ComputeRects(c.workspaces[ws], c.workspaceBounds(), c.cfg.Gaps.Inner)
+	rects := layout.ComputeRects(c.workspaces[ws], c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
 	if len(rects) == 0 {
 		b := c.workspaceBounds()
-		g := c.cfg.Gaps.Outer
+		g := c.cfg.Gaps.Outer * c.scale
 		return layout.Rect{X: g, Y: g, W: b.W - 2*g, H: b.H - 2*g}
 	}
 	for _, r := range rects {
@@ -563,7 +575,7 @@ func (c *Client) defaultRectFor(ws int) layout.Rect {
 func (c *Client) cellsForNewPane(ws int) (cols, rows int) {
 	rect := c.defaultRectFor(ws)
 	cw, ch := c.atlas.CellSize()
-	pad := 2 * c.cfg.Font.InnerPadding
+	pad := 2 * c.cfg.Font.InnerPadding * c.scale
 	return max(int((rect.W-pad)/cw), 1), max(int((rect.H-pad)/ch), 1)
 }
 
@@ -575,7 +587,7 @@ func (c *Client) animateLayoutChange(ws int, eventName string) {
 
 	if zoomedID, isZoomed := c.zoomed[ws]; isZoomed {
 		b := c.workspaceBounds()
-		g := c.cfg.Gaps.Outer
+		g := c.cfg.Gaps.Outer * c.scale
 		full := layout.Rect{X: g, Y: g, W: b.W - 2*g, H: b.H - 2*g}
 		for id, p := range c.panesInWorkspace(ws) {
 			if id == zoomedID {
@@ -590,7 +602,7 @@ func (c *Client) animateLayoutChange(ws int, eventName string) {
 		return
 	}
 
-	rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner)
+	rects := layout.ComputeRects(tree, c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
 	for id, p := range c.panesInWorkspace(ws) {
 		if r, ok := rects[id]; ok {
 			c.retargetPane(p, r, spec)
@@ -613,7 +625,7 @@ func (c *Client) retargetPane(p *Pane, r layout.Rect, spec config.EventSpec) {
 
 func (c *Client) recomputeAllRects(jump bool) {
 	for ws := range c.workspaces {
-		rects := layout.ComputeRects(c.workspaces[ws], c.workspaceBounds(), c.cfg.Gaps.Inner)
+		rects := layout.ComputeRects(c.workspaces[ws], c.workspaceBounds(), c.cfg.Gaps.Inner*c.scale)
 		for id, p := range c.panesInWorkspace(ws) {
 			r, ok := rects[id]
 			if !ok {
@@ -651,12 +663,44 @@ func (c *Client) saveLayout() {
 	}
 }
 
-// Resize handles a live window resize: per spec, "no animation; layout
-// follows the window live." PTY resize is still debounced to the
-// settle-check in Update, not sent on every single resize event.
-func (c *Client) Resize(w, h float64) {
+// Resize handles a live window resize and/or device-scale-factor change
+// (cmd/bloo's LayoutF calls this on essentially every frame with the
+// window's current *physical* pixel size and scale — see its doc
+// comment): per spec, "no animation; layout follows the window live."
+// PTY resize is still debounced to the settle-check in Update, not sent
+// on every single resize event.
+func (c *Client) Resize(w, h, scale float64) {
+	if scale != c.scale {
+		c.rescale(scale)
+	}
 	c.winW, c.winH = w, h
 	c.recomputeAllRects(true)
+}
+
+// rescale rebuilds the glyph atlas and every pane's texture at the new
+// physical font size (Font.Size * scale) whenever the device scale
+// factor changes (startup, or the window moved to a monitor with a
+// different Retina scale). Bloo renders natively at physical
+// resolution — rasterizing glyphs small and then relying on
+// Ebitengine's final nearest-neighbor upscale (see gameforui.go) is
+// exactly the blur/jagged-edges bug this replaces.
+func (c *Client) rescale(scale float64) {
+	c.scale = scale
+	atlas, err := render.NewAtlas(c.cfg.Font.Size*scale, c.cfg.Font.LineHeight)
+	if err != nil {
+		log.Printf("bloo: rescale to %vx: rebuilding atlas: %v", scale, err)
+		return
+	}
+	c.atlas = atlas
+	padding, lineThickness := paneTextureMetrics(c.cfg, scale)
+	for _, p := range c.panes {
+		p.Texture = render.NewPaneTexture(c.atlas, p.Cols, p.Rows,
+			parseHexColor(c.cfg.Colors.Foreground), parseHexColor(c.cfg.Colors.Background),
+			padding, lineThickness)
+		p.Dirty = true
+	}
+	cw, ch := c.atlas.CellSize()
+	log.Printf("bloo: rescale: scale=%v fontSize=%v cellW=%v cellH=%v", scale, math.Round(c.cfg.Font.Size*scale), cw, ch)
 }
 
 func containsPane(n *layout.Node, id uint32) bool {

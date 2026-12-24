@@ -120,9 +120,11 @@ func Default() *Config {
 	cfg := &Config{
 		Theme: "tokyo-night",
 		Font: Font{
-			Family:       "JetBrains Mono",
-			Size:         13,
-			LineHeight:   1.2,
+			Family: "JetBrains Mono",
+			Size:   13,
+			// JetBrains Mono's own metrics already include generous line
+			// spacing; 1.2 on top of that was double-applying it.
+			LineHeight:   1.0,
 			InnerPadding: 11,
 		},
 		Gaps: Gaps{Inner: 6, Outer: 12},

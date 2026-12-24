@@ -1,6 +1,7 @@
 package client
 
 import (
+	"math"
 	"sync"
 	"time"
 
@@ -102,13 +103,14 @@ func (p *Pane) takeInbox() []byte {
 // Without draining Read, Term.Write can block forever the moment the
 // emulator needs to emit one of these (it's backed by a synchronous
 // io.Pipe) — see the package doc on Terminal.Read.
-func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render.Atlas, x, y, w, h float64, cfg *config.Config, sendInput func([]byte)) *Pane {
+func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render.Atlas, x, y, w, h float64, cfg *config.Config, scale float64, sendInput func([]byte)) *Pane {
 	term := vt.NewGhosttyTerminal(cols, rows)
 	term.SetDefaultColors(parseHexColor(cfg.Colors.Background), parseHexColor(cfg.Colors.Foreground))
+	padding, lineThickness := paneTextureMetrics(cfg, scale)
 	p := &Pane{
 		ID: id, Workspace: workspace, Cwd: cwd,
 		Term:    term,
-		Texture: render.NewPaneTexture(atlas, cols, rows, parseHexColor(cfg.Colors.Foreground), parseHexColor(cfg.Colors.Background), cfg.Font.InnerPadding),
+		Texture: render.NewPaneTexture(atlas, cols, rows, parseHexColor(cfg.Colors.Foreground), parseHexColor(cfg.Colors.Background), padding, lineThickness),
 		Cols:    cols, Rows: rows,
 		X: anim.NewBezier(x, anim.Snappy, 0), Y: anim.NewBezier(y, anim.Snappy, 0),
 		W: anim.NewBezier(w, anim.Snappy, 0), H: anim.NewBezier(h, anim.Snappy, 0),
@@ -128,6 +130,17 @@ func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render
 	})
 	go p.drainQueryReplies(sendInput)
 	return p
+}
+
+// paneTextureMetrics derives a pane texture's padding and hairline
+// (underline/strikethrough) thickness from the configured logical
+// values and the current device scale factor. Rendering happens
+// entirely in physical pixels (see Client.rescale), so every logical
+// config dimension is scaled exactly once, here — both NewPane and
+// Client.rescale (which rebuilds every pane's texture when the scale
+// changes) go through this one place.
+func paneTextureMetrics(cfg *config.Config, scale float64) (padding, lineThickness float64) {
+	return cfg.Font.InnerPadding * scale, math.Max(math.Round(scale), 1)
 }
 
 // drainQueryReplies runs for the pane's whole lifetime, exiting once
@@ -176,9 +189,13 @@ func (p *Pane) SyncCursorTarget() {
 		return
 	}
 	p.lastCursorCol, p.lastCursorRow = pos.X, pos.Y
-	cw, ch := p.Texture.CellSize()
-	p.CursorX.SetTarget(float64(pos.X) * cw)
-	p.CursorY.SetTarget(float64(pos.Y) * ch)
+	// CellOrigin (not col*cellW/row*cellH computed inline) so the cursor
+	// overlay lands on the same pixel as the glyph it's sitting on top
+	// of — appendCell in panetexture.go insets every cell by the pane's
+	// padding, and this must match.
+	x, y := p.Texture.CellOrigin(pos.X, pos.Y)
+	p.CursorX.SetTarget(x)
+	p.CursorY.SetTarget(y)
 }
 
 type cursorTrailSample struct {

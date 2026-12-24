@@ -73,6 +73,14 @@ var GradientColorB vec4
 var Angle float
 var FocusAmount float
 var GlowStrength float
+// DeviceScale is the current Retina device scale factor (1 on a
+// standard-DPI display, 2 on most Retina displays). Every pixel-space
+// constant below (the edge AA band, the border's soft-clamp bounds, the
+// glow falloff distance) was tuned at a 1x reference scale; everything
+// Bloo renders is now native physical pixels (see atlas.go and
+// Client.rescale), so these must scale up too or they'd look
+// proportionally thinner/tighter at higher device scales.
+var DeviceScale float
 
 func roundedBoxSDF(p vec2, b vec2, r float) float {
 	q := abs(p) - b + vec2(r, r)
@@ -91,18 +99,18 @@ func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
 	local := dstPos.xy - Origin
 	d := roundedBoxSDF(local-Size*0.5, Size*0.5, Radius)
 
-	edgeAlpha := 1.0 - smoothstep(-1.0, 0.0, d)
+	edgeAlpha := 1.0 - smoothstep(-DeviceScale, 0.0, d)
 
 	borderColor := borderColorAt(local)
 	// Band width is proportional to BorderWidth (clamped) rather than a
 	// fixed 2px, so a 1px border reads crisp instead of blurry.
-	soft := clamp(BorderWidth*0.5, 0.4, 1.0)
+	soft := clamp(BorderWidth*0.5, 0.4*DeviceScale, 1.0*DeviceScale)
 	borderBand := smoothstep(-BorderWidth-soft, -BorderWidth+soft, d) * step(0.0, BorderWidth)
 
 	result := BackgroundColor
 	result = mix(result, borderColor, borderBand)
 
-	glowBand := (1.0 - clamp(-d/8.0, 0.0, 1.0)) * GlowStrength
+	glowBand := (1.0 - clamp(-d/(8.0*DeviceScale), 0.0, 1.0)) * GlowStrength
 	// mix (not +=) keeps this a safe premultiplied-alpha color: it can
 	// never exceed either input, unlike an unclamped additive blend.
 	result.rgb = mix(result.rgb, borderColor.rgb, glowBand*0.5)
@@ -126,6 +134,7 @@ var ClipSize vec2
 var Radius float
 var Brightness float
 var Saturation float
+var DeviceScale float
 
 func roundedBoxSDF(p vec2, b vec2, r float) float {
 	q := abs(p) - b + vec2(r, r)
@@ -135,7 +144,7 @@ func roundedBoxSDF(p vec2, b vec2, r float) float {
 func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
 	local := dstPos.xy - Origin
 	d := roundedBoxSDF(local-ClipSize*0.5, ClipSize*0.5, Radius)
-	edgeAlpha := 1.0 - smoothstep(-1.0, 0.0, d)
+	edgeAlpha := 1.0 - smoothstep(-DeviceScale, 0.0, d)
 
 	base := imageSrc0At(srcPos) * color
 	gray := dot(base.rgb, vec3(0.299, 0.587, 0.114))
@@ -197,6 +206,13 @@ type PaneDraw struct {
 	Saturation      float64 // 0..1, 1 = full color, 0 = grayscale (unfocused panes recede)
 	Opacity         float64 // animated fade in/out, multiplied with PaneOpacity
 
+	// DeviceScale is the current Retina device scale factor, used by
+	// both shaders to scale their hardcoded pixel-space AA/falloff
+	// constants (see frameShaderSrc/contentShaderSrc). Defaults to 1 if
+	// left zero (e.g. a caller that doesn't care about Retina, like a
+	// test), rather than silently rendering with zero antialiasing.
+	DeviceScale float64
+
 	// Shadow: a soft drop shadow drawn under the pane so it looks like
 	// it's floating. Radius 0 disables it.
 	ShadowColor   color.Color
@@ -212,6 +228,9 @@ var DebugSkipShader = os.Getenv("BLOO_SKIP_SHADER") != ""
 
 func DrawPane(dst *ebiten.Image, shaders *Shaders, p PaneDraw) {
 	alpha := float32(p.Opacity)
+	if p.DeviceScale <= 0 {
+		p.DeviceScale = 1
+	}
 
 	if p.ShadowRadius > 0 && p.ShadowColor != nil {
 		drawShadowPass(dst, shaders.Shadow, p, alpha)
@@ -245,11 +264,12 @@ func DrawPane(dst *ebiten.Image, shaders *Shaders, p PaneDraw) {
 	opts.ColorScale.ScaleAlpha(alpha)
 	opts.Images[0] = p.Texture
 	opts.Uniforms = map[string]any{
-		"Origin":     [2]float32{float32(p.X + inset), float32(p.Y + inset)},
-		"ClipSize":   [2]float32{float32(clipW), float32(clipH)},
-		"Radius":     float32(max(p.CornerRadius-inset, 0)),
-		"Brightness": float32(p.Brightness),
-		"Saturation": float32(p.Saturation),
+		"Origin":      [2]float32{float32(p.X + inset), float32(p.Y + inset)},
+		"ClipSize":    [2]float32{float32(clipW), float32(clipH)},
+		"Radius":      float32(max(p.CornerRadius-inset, 0)),
+		"Brightness":  float32(p.Brightness),
+		"Saturation":  float32(p.Saturation),
+		"DeviceScale": float32(p.DeviceScale),
 	}
 	dst.DrawRectShader(w, h, shaders.Content, opts)
 }
@@ -278,6 +298,7 @@ func drawFramePass(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, alpha f
 		"Angle":           float32(p.Angle),
 		"FocusAmount":     float32(p.FocusAmount),
 		"GlowStrength":    float32(p.GlowStrength),
+		"DeviceScale":     float32(p.DeviceScale),
 	}
 	dst.DrawRectShader(w, h, shader, opts)
 }

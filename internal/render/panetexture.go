@@ -27,6 +27,12 @@ type PaneTexture struct {
 	img        *ebiten.Image
 	cols, rows int
 	padding    float64 // breathing room (px) between the pane border and the text grid
+	// lineThickness is the underline/strikethrough stroke width, in the
+	// same pixel space as the atlas (the caller rounds it from the
+	// current device scale factor, so a hairline stays a crisp whole
+	// pixel at any Retina scale instead of a fixed "1" that would look
+	// proportionally thinner as physical resolution goes up).
+	lineThickness float64
 
 	defaultFg, defaultBg color.Color
 
@@ -37,9 +43,12 @@ type PaneTexture struct {
 	indices  []uint16
 }
 
-func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color, padding float64) *PaneTexture {
+func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color, padding, lineThickness float64) *PaneTexture {
 	if padding < 0 {
 		padding = 0
+	}
+	if lineThickness < 1 {
+		lineThickness = 1
 	}
 	cellW, cellH := atlas.CellSize()
 	w := int(cellW*float64(cols) + 2*padding)
@@ -51,13 +60,14 @@ func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Col
 		h = 1
 	}
 	return &PaneTexture{
-		atlas:     atlas,
-		img:       ebiten.NewImage(w, h),
-		cols:      cols,
-		rows:      rows,
-		padding:   padding,
-		defaultFg: defaultFg,
-		defaultBg: defaultBg,
+		atlas:         atlas,
+		img:           ebiten.NewImage(w, h),
+		cols:          cols,
+		rows:          rows,
+		padding:       padding,
+		lineThickness: lineThickness,
+		defaultFg:     defaultFg,
+		defaultBg:     defaultBg,
 	}
 }
 
@@ -162,10 +172,11 @@ func (pt *PaneTexture) appendCell(cell vt.Cell, col, row int, cellW, cellH float
 	}
 
 	if cell.Attrs.Has(vt.AttrUnderline) {
-		pt.appendQuad(px, py+ch-1, w, 1, pt.atlas.WhiteRect, fg)
+		lt := float32(pt.lineThickness)
+		pt.appendQuad(px, py+ch-lt, w, lt, pt.atlas.WhiteRect, fg)
 	}
 	if cell.Attrs.Has(vt.AttrStrikethrough) {
-		pt.appendQuad(px, py+ch/2, w, 1, pt.atlas.WhiteRect, fg)
+		pt.appendQuad(px, py+ch/2, w, float32(pt.lineThickness), pt.atlas.WhiteRect, fg)
 	}
 }
 
