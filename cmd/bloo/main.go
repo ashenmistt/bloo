@@ -118,23 +118,31 @@ func newGame(cl *client.Client, perfLogPath string) *game {
 	return g
 }
 
-// maxFrameDT caps the delta time passed to animations. In
-// FPSModeVsyncOffMinimum (the idle state the client spends most of its
-// time in by design), Update is only called on new input or
-// ScheduleFrame — so lastUpdateAt can be stale by a long idle gap. An
-// uncapped dt on the first frame back would be huge, and
-// AnimatedValue.Advance treats "elapsed >= duration" as "done": every
-// in-flight animation would complete in that single giant step, so
-// panes would pop into place instead of animating. Capping dt forces
-// even the first post-idle frame to behave like a normal frame.
-const maxFrameDT = 50 * time.Millisecond
+// maxFrameDT caps one animation step at two 60Hz frames, so a stall slows
+// the motion down instead of skipping part of it.
+const maxFrameDT = 2 * time.Second / 60
+
+// wakeFrameDT is the step for the first frame after sleeping: nothing was
+// moving during the gap, so none of it is animation time.
+const wakeFrameDT = time.Second / 120
+
+// idleAfterFrames is how many still frames are drawn before sleeping.
+const idleAfterFrames = 3
+
+// idleTimeout bounds one sleep, in case something changes the window
+// without queueing an event.
+const idleTimeout = 5 * time.Second
 
 func (g *game) Update() error {
 	now := time.Now()
 	dt := now.Sub(g.lastUpdateAt)
-	if dt > maxFrameDT {
-		dt = maxFrameDT
+	if g.idle {
+		dt = min(dt, wakeFrameDT)
+		// Draw twice per wake: a present that misses its drawable must
+		// not leave stale content up until the next event.
+		g.idle, g.idleFrames = false, idleAfterFrames-1
 	}
+	dt = min(dt, maxFrameDT)
 	g.lastUpdateAt = now
 
 	if isCmdShiftPJustPressed() {
@@ -168,28 +176,10 @@ func (g *game) Update() error {
 
 	if animating {
 		g.idleFrames = 0
-		if g.idle {
-			g.idle = false
-			ebiten.SetFPSMode(ebiten.FPSModeVsyncOn) //nolint:staticcheck // see note on FPSModeVsyncOffMinimum below
-		}
-	} else {
-		g.idleFrames++
-	}
-
-	if !g.idle {
-		if g.idleFrames > 3 {
-			g.idle = true
-			// Deprecated as of Ebitengine v2.5, but still the only API
-			// that actually stops the render/update loop between
-			// frames (the suggested replacement,
-			// SetScreenClearedEveryFrame(false), only skips redundant
-			// GPU clears — it doesn't stop ticking at the display's
-			// refresh rate, so it can't get CPU to ~0% while idle).
-			// Verified empirically: see the milestone-1 spike notes.
-			ebiten.SetFPSMode(ebiten.FPSModeVsyncOffMinimum) //nolint:staticcheck
-		} else {
-			ebiten.ScheduleFrame() //nolint:staticcheck
-		}
+		platform.CancelIdle()
+	} else if g.idleFrames++; g.idleFrames > idleAfterFrames {
+		g.idle = true
+		platform.IdleUntilEvent(idleTimeout)
 	}
 
 	return nil
