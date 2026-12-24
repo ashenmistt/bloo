@@ -86,6 +86,24 @@ type Colors struct {
 	// PaneOpacity/WindowOpacity, so it can't affect anything drawn on
 	// top of them.
 	BackgroundOpacity float64
+	// UnfocusedBackgroundOpacity replaces BackgroundOpacity on panes
+	// without focus; the two crossfade as focus moves.
+	UnfocusedBackgroundOpacity float64
+}
+
+// Cursor configures the cursor trail, modelled on kitty's options of the
+// same names.
+type Cursor struct {
+	// TrailMs is how long the cursor must rest before the trail follows
+	// it (kitty's cursor_trail). 0 disables the trail.
+	TrailMs int
+	// TrailDecayFast/Slow are the seconds the leading and trailing
+	// corners take to close to 1/1024 of their distance.
+	TrailDecayFast float64
+	TrailDecaySlow float64
+	// TrailThreshold is the move, in cells, that must be exceeded on
+	// either axis to start a trail.
+	TrailThreshold int
 }
 
 type Event struct {
@@ -111,6 +129,10 @@ type Animation struct {
 	Enabled bool
 	Curves  map[string][4]float64
 	Events  map[string]Event
+	// OpenScale/CloseScale are the pop sizes a pane grows from and
+	// shrinks to (Hyprland's "popin 87%").
+	OpenScale  float64
+	CloseScale float64
 }
 
 type Config struct {
@@ -119,20 +141,33 @@ type Config struct {
 	Gaps      Gaps
 	Border    Border
 	Colors    Colors
+	Cursor    Cursor
 	Animation Animation
 	Keybinds  map[string]string // action name -> key chord override, e.g. "new_pane" -> "cmd+enter"
 }
 
-// Animation event names, matching the spec's curve/timing table.
+// Animation event names. Open/close drive a pane's scale and
+// open_fade/close_fade its alpha, separately, as Hyprland splits
+// windowsIn/windowsOut from fadeIn/fadeOut. Move is every other pane
+// making room.
 const (
 	EventOpen      = "open"
+	EventOpenFade  = "open_fade"
 	EventClose     = "close"
+	EventCloseFade = "close_fade"
+	EventMove      = "move"
 	EventFocus     = "focus"
 	EventSwap      = "swap"
 	EventResize    = "resize"
 	EventZoom      = "zoom"
 	EventWorkspace = "workspace"
 )
+
+// easySpring is Hyprland's default window spring: about 2% overshoot,
+// settled in roughly 400ms.
+func easySpring() *SpringParams {
+	return &SpringParams{Stiffness: 238.1191, Damping: 24.21279333}
+}
 
 // Default returns Bloo's built-in defaults, used whenever the config
 // file is missing or a key is unset within it.
@@ -165,24 +200,42 @@ func Default() *Config {
 			// float over the desktop. Panes get their own frosted
 			// "glass" look via BackgroundOpacity instead.
 			WindowOpacity:     0,
-			PaneOpacity:       0.82,
-			BackgroundOpacity: 0.80,
+			PaneOpacity:       1,
+			BackgroundOpacity: 0.72,
+
+			UnfocusedBackgroundOpacity: 0.62,
+		},
+		Cursor: Cursor{
+			TrailMs:        3,
+			TrailDecayFast: 0.1,
+			TrailDecaySlow: 0.4,
+			TrailThreshold: 2,
 		},
 		Animation: Animation{
 			Enabled: true,
+			// Curves and the "easy" spring are Hyprland's defaults.
 			Curves: map[string][4]float64{
-				"snappy": {0.23, 1.0, 0.32, 1.0},
-				"bouncy": {0.05, 0.9, 0.1, 1.05},
+				"snappy":        {0.23, 1.0, 0.32, 1.0},
+				"bouncy":        {0.05, 0.9, 0.1, 1.05},
+				"easeOutQuint":  {0.23, 1.0, 0.32, 1.0},
+				"easeInOut":     {0.65, 0.05, 0.36, 1.0},
+				"linear":        {0, 0, 1, 1},
+				"almost_linear": {0.5, 0.5, 0.75, 1.0},
 			},
 			Events: map[string]Event{
-				EventOpen:      {Curve: "bouncy", Ms: 220},
-				EventClose:     {Curve: "snappy", Ms: 160},
-				EventFocus:     {Curve: "snappy", Ms: 120},
-				EventSwap:      {Curve: "snappy", Ms: 220},
-				EventResize:    {Curve: "snappy", Ms: 180},
-				EventZoom:      {Curve: "snappy", Ms: 220},
-				EventWorkspace: {Curve: "snappy", Ms: 260},
+				EventOpen:      {Spring: easySpring()},
+				EventOpenFade:  {Curve: "almost_linear", Ms: 200},
+				EventClose:     {Curve: "easeInOut", Ms: 260},
+				EventCloseFade: {Curve: "almost_linear", Ms: 240},
+				EventMove:      {Spring: easySpring()},
+				EventFocus:     {Curve: "easeOutQuint", Ms: 400},
+				EventSwap:      {Spring: easySpring()},
+				EventResize:    {Spring: easySpring()},
+				EventZoom:      {Spring: easySpring()},
+				EventWorkspace: {Spring: easySpring()},
 			},
+			OpenScale:  0.87,
+			CloseScale: 0.87,
 		},
 		Keybinds: map[string]string{},
 	}
@@ -209,6 +262,7 @@ type rawConfig struct {
 	Gaps      *rawGaps          `toml:"gaps"`
 	Border    *rawBorder        `toml:"border"`
 	Colors    *rawColors        `toml:"colors"`
+	Cursor    *rawCursor        `toml:"cursor"`
 	Animation *rawAnimation     `toml:"animation"`
 	Keybinds  map[string]string `toml:"keybinds"`
 }
@@ -249,12 +303,24 @@ type rawColors struct {
 	WindowOpacity     *float64    `toml:"window_opacity"`
 	PaneOpacity       *float64    `toml:"pane_opacity"`
 	BackgroundOpacity *float64    `toml:"background_opacity"`
+
+	UnfocusedBackgroundOpacity *float64 `toml:"unfocused_background_opacity"`
+}
+
+type rawCursor struct {
+	TrailMs        *int     `toml:"trail"`
+	TrailDecayFast *float64 `toml:"trail_decay_fast"`
+	TrailDecaySlow *float64 `toml:"trail_decay_slow"`
+	TrailThreshold *int     `toml:"trail_start_threshold"`
 }
 
 type rawAnimation struct {
 	Enabled *bool                 `toml:"enabled"`
 	Curves  map[string][4]float64 `toml:"curves"`
 	Events  map[string]rawEvent   `toml:"events"`
+
+	OpenScale  *float64 `toml:"open_scale"`
+	CloseScale *float64 `toml:"close_scale"`
 }
 
 type rawEvent struct {
@@ -376,20 +442,54 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 		}
 		if c.BackgroundOpacity != nil {
 			cfg.Colors.BackgroundOpacity = *c.BackgroundOpacity
+			// Setting only the one key means "all panes", not "just the
+			// focused one".
+			cfg.Colors.UnfocusedBackgroundOpacity = *c.BackgroundOpacity
+		}
+		if c.UnfocusedBackgroundOpacity != nil {
+			cfg.Colors.UnfocusedBackgroundOpacity = *c.UnfocusedBackgroundOpacity
+		}
+	}
+	if raw.Cursor != nil {
+		c := raw.Cursor
+		if c.TrailMs != nil {
+			cfg.Cursor.TrailMs = *c.TrailMs
+		}
+		if c.TrailDecayFast != nil {
+			cfg.Cursor.TrailDecayFast = *c.TrailDecayFast
+		}
+		if c.TrailDecaySlow != nil {
+			cfg.Cursor.TrailDecaySlow = *c.TrailDecaySlow
+		}
+		if c.TrailThreshold != nil {
+			cfg.Cursor.TrailThreshold = *c.TrailThreshold
 		}
 	}
 	if raw.Animation != nil {
 		if raw.Animation.Enabled != nil {
 			cfg.Animation.Enabled = *raw.Animation.Enabled
 		}
+		if raw.Animation.OpenScale != nil {
+			cfg.Animation.OpenScale = *raw.Animation.OpenScale
+		}
+		if raw.Animation.CloseScale != nil {
+			cfg.Animation.CloseScale = *raw.Animation.CloseScale
+		}
 		maps.Copy(cfg.Animation.Curves, raw.Animation.Curves)
 		for name, ev := range raw.Animation.Events {
 			merged := cfg.Animation.Events[name]
+			// Naming a curve or duration opts out of a default spring,
+			// which would otherwise silently win in Resolve.
 			if ev.Curve != nil {
 				merged.Curve = *ev.Curve
+				merged.Spring = nil
 			}
 			if ev.Ms != nil {
 				merged.Ms = *ev.Ms
+				merged.Spring = nil
+			}
+			if merged.Spring == nil && ev.Spring == nil && merged.Ms == 0 && ev.Ms == nil {
+				merged.Ms = 250
 			}
 			if ev.Spring != nil {
 				merged.Spring = ev.Spring

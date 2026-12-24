@@ -80,8 +80,8 @@ open = { curve = "custom", ms = 500 }
 	}
 	// An event we didn't override (close) must keep its default.
 	closeSpec := cfg.Resolve(EventClose)
-	if closeSpec.Duration != 160*time.Millisecond {
-		t.Fatalf("close duration = %v, want default 160ms", closeSpec.Duration)
+	if closeSpec.Duration != 260*time.Millisecond {
+		t.Fatalf("close duration = %v, want default 260ms", closeSpec.Duration)
 	}
 }
 
@@ -226,5 +226,29 @@ func TestUnknownThemeNameIgnored(t *testing.T) {
 	}
 	if cfg.Colors.Background != Default().Colors.Background {
 		t.Fatalf("expected default theme to be kept for an unknown theme name, got %q", cfg.Colors.Background)
+	}
+}
+
+func TestCurveOverridesDefaultSpring(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	body := "[cursor]\ntrail = 0\n[colors]\nbackground_opacity = 0.5\n[animation.events.open]\ncurve = \"linear\"\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec := cfg.Resolve(EventOpen); spec.UseSpring || spec.Duration <= 0 {
+		t.Fatalf("open = %+v, want a bezier with a real duration", spec)
+	}
+	if spec := cfg.Resolve(EventMove); !spec.UseSpring {
+		t.Fatal("untouched events must keep their default spring")
+	}
+	if cfg.Cursor.TrailMs != 0 || cfg.Cursor.TrailThreshold != 2 {
+		t.Fatalf("cursor = %+v, want trail off and other defaults kept", cfg.Cursor)
+	}
+	if cfg.Colors.UnfocusedBackgroundOpacity != 0.5 {
+		t.Fatal("background_opacity alone must apply to unfocused panes too")
 	}
 }
