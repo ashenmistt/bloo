@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -42,6 +43,7 @@ type game struct {
 	csvLogger *hud.CSVLogger
 
 	lastStderrLog time.Time
+	drawDur       time.Duration
 
 	dragging    bool
 	lastCursorX int
@@ -187,6 +189,7 @@ func (g *game) Update() error {
 
 func (g *game) Draw(screen *ebiten.Image) {
 	renderStart := time.Now()
+	defer func() { g.drawDur = time.Since(renderStart) }()
 
 	renderTime := g.client.Draw(screen)
 
@@ -335,6 +338,18 @@ func main() {
 	debugStderrLog = os.Getenv("BLOO_DEBUG_LOG") != ""
 
 	socketPath := *socketFlag
+	stopDemo := func() {}
+	if *demoFlag != "" {
+		if _, ok := scenarios[*demoFlag]; !ok {
+			log.Fatalf("bloo: unknown demo %q; have %s", *demoFlag, strings.Join(demoNames(), ", "))
+		}
+		stop, err := startDemoServer(socketPath)
+		if err != nil {
+			log.Fatalf("bloo: demo: %v", err)
+		}
+		stopDemo = stop
+		defer stopDemo()
+	}
 	if socketPath == "" {
 		socketPath = server.DefaultSocketPath()
 	}
@@ -359,6 +374,7 @@ func main() {
 
 	cl, err := client.New(cfg, socketPath, *sessionFlag)
 	if err != nil {
+		stopDemo()
 		log.Fatalf("bloo: %v", err)
 	}
 	defer cl.Close()
@@ -382,7 +398,23 @@ func main() {
 	platform.StartClearingQuitShortcut()
 
 	g := newGame(cl, *perfLog)
-	if err := ebiten.RunGameWithOptions(g, &ebiten.RunGameOptions{ScreenTransparent: true}); err != nil {
+	opts := &ebiten.RunGameOptions{ScreenTransparent: true}
+	if *demoFlag != "" {
+		d, err := newDemo(g, *demoFlag, *demoDump, *demoCSVPath)
+		if err != nil {
+			log.Printf("bloo: demo: %v", err)
+			return
+		}
+		// A dump needs no display, so leave the user's focus alone. Real
+		// time needs it: Ebitengine caps unfocused windows at 60Hz.
+		opts.InitUnfocused = *demoDump != ""
+		if err := ebiten.RunGameWithOptions(d, opts); err != nil {
+			log.Print(err)
+		}
+		d.finish()
+		return
+	}
+	if err := ebiten.RunGameWithOptions(g, opts); err != nil {
 		log.Fatal(err)
 	}
 }
