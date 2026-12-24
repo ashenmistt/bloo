@@ -116,13 +116,24 @@ func (t *charmTerminal) Width() int                  { return t.em.Width() }
 func (t *charmTerminal) Height() int                 { return t.em.Height() }
 
 func (t *charmTerminal) CellAt(x, y int) Cell {
-	return convertCell(t.em.CellAt(x, y))
+	return t.themed(convertCell(t.em.CellAt(x, y)))
+}
+
+// themed applies the palette: the emulator leaves basic colors symbolic.
+func (t *charmTerminal) themed(c Cell) Cell {
+	if b, ok := c.Fg.(ansi.BasicColor); ok {
+		c.Fg = t.em.IndexedColor(int(b))
+	}
+	if b, ok := c.Bg.(ansi.BasicColor); ok {
+		c.Bg = t.em.IndexedColor(int(b))
+	}
+	return c
 }
 
 func (t *charmTerminal) ScrollbackLen() int { return t.em.ScrollbackLen() }
 
 func (t *charmTerminal) ScrollbackCellAt(x, y int) Cell {
-	return convertCell(t.em.ScrollbackCellAt(x, y))
+	return t.themed(convertCell(t.em.ScrollbackCellAt(x, y)))
 }
 
 func (t *charmTerminal) CursorPosition() Pos {
@@ -146,6 +157,12 @@ func (t *charmTerminal) SetDefaultColors(bg, fg color.Color) {
 	t.em.SetBackgroundColor(bg)
 	t.em.SetDefaultForegroundColor(fg)
 	t.em.SetForegroundColor(fg)
+}
+
+func (t *charmTerminal) SetPalette(ansi [16]color.Color) {
+	for i, c := range ansi {
+		t.em.SetIndexedColor(i, c)
+	}
 }
 
 func (t *charmTerminal) SetCallbacks(cb Callbacks) { t.cb = cb }

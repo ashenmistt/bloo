@@ -1,6 +1,7 @@
 package vt
 
 import (
+	"image/color"
 	"testing"
 	"time"
 )
@@ -209,6 +210,24 @@ func TestWideCJKCellsTakeTwoCells(t *testing.T) {
 		cell := term.CellAt(0, 0)
 		if cell.Width != 2 {
 			t.Fatalf("CJK cell width = %d, want 2", cell.Width)
+		}
+	})
+}
+
+func TestSetPalette(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, newTerm func(cols, rows int) Terminal) {
+		term := newTerm(10, 2)
+		defer term.Close()
+		var ansi [16]color.Color
+		for i := range ansi {
+			ansi[i] = color.RGBA{R: uint8(i), G: 100, B: 200, A: 255}
+		}
+		term.SetPalette(ansi)
+		term.Write([]byte("\x1b[32mA\x1b[91mB\x1b[38;5;196mC"))
+		for i, want := range []color.RGBA{{2, 100, 200, 255}, {9, 100, 200, 255}, {255, 0, 0, 255}} {
+			if got := color.RGBAModel.Convert(term.CellAt(i, 0).Fg); got != want {
+				t.Errorf("cell %d fg = %v, want %v", i, got, want)
+			}
 		}
 	})
 }

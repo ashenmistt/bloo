@@ -403,6 +403,15 @@ func (t *ghosttyTerminal) SetDefaultColors(bg, fg color.Color) {
 	C.ghostty_terminal_set(t.t, C.GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, unsafe.Pointer(&fgRGB))
 }
 
+func (t *ghosttyTerminal) SetPalette(ansi [16]color.Color) {
+	var palette [256]C.GhosttyColorRgb
+	C.ghostty_terminal_get(t.t, C.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT, unsafe.Pointer(&palette[0]))
+	for i, c := range ansi {
+		palette[i] = toGhosttyRGB(c)
+	}
+	C.ghostty_terminal_set(t.t, C.GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, unsafe.Pointer(&palette[0]))
+}
+
 func toGhosttyRGB(c color.Color) C.GhosttyColorRgb {
 	r, g, b, _ := c.RGBA()
 	return C.GhosttyColorRgb{r: C.uint8_t(r >> 8), g: C.uint8_t(g >> 8), b: C.uint8_t(b >> 8)}

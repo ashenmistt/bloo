@@ -5,15 +5,10 @@ import (
 	"image/color"
 	"testing"
 
+	"bloo/internal/rendertest"
 	"bloo/internal/vt"
 )
 
-// TestPaneTextureRendersWithoutPanicking is a smoke test: Ebitengine
-// images normally require a running game loop/GPU context, but
-// ebiten.NewImage and image manipulation work fine in a plain `go test`
-// process (no window needed) as long as we never call RunGame. This
-// catches atlas/font-loading and draw-call wiring bugs before they show
-// up only when the real GUI is running.
 func TestPaneTextureRendersWithoutPanicking(t *testing.T) {
 	atlas, err := NewAtlas(13, 1.2)
 	if err != nil {
@@ -127,4 +122,87 @@ func runeCellWidth(s string) int {
 		return 2
 	}
 	return 1
+}
+
+// renderText renders s on an 8x3 grid, white on blue by default, and
+// returns a reader for one cell's pixels.
+func renderText(t *testing.T, s string) (*PaneTexture, func(col, row int) []color.RGBA) {
+	t.Helper()
+	atlas, err := NewAtlas(26, 1)
+	if err != nil {
+		t.Fatalf("NewAtlas: %v", err)
+	}
+	term := vt.NewCharmTerminal(8, 3)
+	t.Cleanup(func() { term.Close() })
+	term.SetDefaultColors(color.RGBA{0, 0, 200, 255}, color.White)
+	term.Write([]byte(s))
+	pt := NewPaneTexture(atlas, 8, 3, color.White, color.Black, 10, 2, 1)
+	pt.Render(term)
+	px := rendertest.Pixels(pt.Image())
+	return pt, func(col, row int) (out []color.RGBA) {
+		x0, y0 := pt.CellOrigin(col, row)
+		cw, ch := pt.CellSize()
+		for y := range int(ch) {
+			for x := range int(cw) {
+				out = append(out, px.RGBAAt(int(x0)+x, int(y0)+y))
+			}
+		}
+		return out
+	}
+}
+
+func TestDefaultBackgroundIsTransparent(t *testing.T) {
+	pt, cell := renderText(t, "M\x1b[44m \x1b[48;2;0;0;200m \x1b[0;7m \x1b[0;4m \x1b[0;2mM")
+	for _, c := range cell(6, 0) {
+		if c != (color.RGBA{}) {
+			t.Fatalf("empty cell pixel = %v, want transparent", c)
+		}
+	}
+	expect(t, "Background()", color.RGBAModel.Convert(pt.Background()).(color.RGBA), color.RGBA{0, 0, 200, 255}, 0)
+
+	solid := 0
+	for _, c := range cell(0, 0) {
+		// White text: premultiplied means every channel equals alpha.
+		if c.R != c.A || c.G != c.A || c.B != c.A {
+			t.Fatalf("glyph pixel %v is not premultiplied white", c)
+		}
+		if c.A == 255 {
+			solid++
+		}
+	}
+	if solid < 50 {
+		t.Fatalf("only %d fully opaque text pixels", solid)
+	}
+
+	for col, what := range map[int]string{1: "SGR background", 2: "SGR background equal to the default", 3: "reversed cell"} {
+		for _, c := range cell(col, 0) {
+			if c.A != 255 {
+				t.Fatalf("%s pixel = %v, want opaque", what, c)
+			}
+		}
+	}
+	underline := cell(4, 0)
+	expect(t, "underline", underline[len(underline)-1], color.RGBA{255, 255, 255, 255}, 0)
+
+	faint := color.RGBA{}
+	for _, c := range cell(5, 0) {
+		if c.A > faint.A {
+			faint = c
+		}
+	}
+	expect(t, "faint text", faint, color.RGBA{153, 153, 233, 255}, 1)
+}
+
+// TestGlyphsAreCopiedUnscaled compares a drawn cell with its atlas tile.
+func TestGlyphsAreCopiedUnscaled(t *testing.T) {
+	pt, cell := renderText(t, "M")
+	tile := pt.atlas.GlyphRect("M", false, false, 1)
+	atlas := rendertest.Pixels(pt.atlas.Image())
+	cw, _ := pt.CellSize()
+	for i, c := range cell(0, 0) {
+		x, y := i%int(cw), i/int(cw)
+		if want := atlas.RGBAAt(tile.Min.X+x, tile.Min.Y+y); c != want {
+			t.Fatalf("texel %d,%d = %v, atlas has %v", x, y, c, want)
+		}
+	}
 }
