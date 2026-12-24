@@ -116,3 +116,13 @@ type Terminal interface {
 	SetCallbacks(Callbacks)
 	Close() error
 }
+
+// WriteReplay writes old output without answering the queries in it. Only
+// the ghostty backend, the one the client uses, can stay quiet.
+func WriteReplay(t Terminal, p []byte) {
+	if g, ok := t.(*ghosttyTerminal); ok {
+		g.muted = true
+		defer func() { g.muted = false }()
+	}
+	t.Write(p) //nolint:errcheck // like every other Write, it can't fail
+}

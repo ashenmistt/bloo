@@ -22,6 +22,7 @@ import (
 type outputMsg struct {
 	paneID uint32
 	data   []byte
+	replay bool
 }
 
 // retarget configures a's curve/spring from spec and retargets it to
@@ -317,7 +318,7 @@ func (c *Client) handleAttachOk(ok proto.AttachOk) {
 	}
 
 	for _, info := range ok.Panes {
-		c.addPane(info.ID, info.Workspace, info.Cwd, info.Cols, info.Rows, layout.Rect{})
+		c.addPane(info.ID, info.Workspace, info.Cwd, info.Cols, info.Rows, layout.Rect{}).restored = true
 	}
 	// Panes can have come and gone since the layout was saved.
 	for ws, tree := range c.workspaces {
@@ -380,17 +381,17 @@ func (c *Client) addPane(id uint32, ws int, cwd string, cols, rows int, rect lay
 // never touch c.panes or any terminal emulator directly — both are
 // main-goroutine-only — they just enqueue raw bytes onto a thread-safe
 // queue that Update() drains each frame.
-func (c *Client) handleReplay(paneID uint32, data []byte) { c.enqueueOutput(paneID, data) }
-func (c *Client) handleOutput(paneID uint32, data []byte) { c.enqueueOutput(paneID, data) }
+func (c *Client) handleReplay(paneID uint32, data []byte) { c.enqueueOutput(paneID, data, true) }
+func (c *Client) handleOutput(paneID uint32, data []byte) { c.enqueueOutput(paneID, data, false) }
 
-func (c *Client) enqueueOutput(paneID uint32, data []byte) {
+func (c *Client) enqueueOutput(paneID uint32, data []byte, replay bool) {
 	if len(data) == 0 {
 		return
 	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	c.outputMu.Lock()
-	c.outputQueue = append(c.outputQueue, outputMsg{paneID: paneID, data: cp})
+	c.outputQueue = append(c.outputQueue, outputMsg{paneID: paneID, data: cp, replay: replay})
 	c.outputMu.Unlock()
 	// Wake the render loop if it's idle: new PTY output must be parsed
 	// and drawn even if nothing was animating when it arrived (a
@@ -417,7 +418,11 @@ func (c *Client) routeOutput(queue []outputMsg) {
 	c.heldOutput = nil
 	for _, msg := range queue {
 		if p, ok := c.panes[msg.paneID]; ok {
-			p.QueueOutput(msg.data)
+			if msg.replay && p.restored {
+				p.QueueReplay(msg.data)
+			} else {
+				p.QueueOutput(msg.data)
+			}
 		} else if len(c.pending) > 0 {
 			c.heldOutput = append(c.heldOutput, msg)
 		}

@@ -277,7 +277,7 @@ func TestCloseTrajectory(t *testing.T) {
 		t.Fatalf("closing starts at %+v", got)
 	}
 	// Whatever still arrives for it must not reach the snapshot.
-	s.c.enqueueOutput(2, []byte("logout\r\n"))
+	s.c.enqueueOutput(2, []byte("logout\r\n"), false)
 	if id, ok := s.c.PaneAt(closed.X.Value()+200, 800); ok {
 		t.Errorf("clicked closing pane, got %d", id)
 	}
@@ -672,7 +672,7 @@ func TestAnimationsOff(t *testing.T) {
 func TestEarlyOutputIsKept(t *testing.T) {
 	s := newSim(t)
 	s.c.ActionNewPane()
-	s.c.enqueueOutput(1, []byte("hi"))
+	s.c.enqueueOutput(1, []byte("hi"), false)
 	s.start()
 	s.link.confirm()
 	s.start()

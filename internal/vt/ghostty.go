@@ -97,6 +97,7 @@ type ghosttyTerminal struct {
 	lastMouseBasic      bool
 	lastMouseSGR        bool
 
+	muted         bool // drop query replies, see WriteReplay
 	snapshotStale bool
 	grid          [][]Cell // [y][x], lazily rebuilt from render_state
 }
@@ -485,7 +486,7 @@ func (t *ghosttyTerminal) Close() error {
 //export bloo_write_pty
 func bloo_write_pty(_ C.GhosttyTerminal, userdata unsafe.Pointer, data *C.uint8_t, length C.size_t) {
 	t := lookupTerminal(userdata)
-	if t == nil || length == 0 {
+	if t == nil || length == 0 || t.muted {
 		return
 	}
 	b := C.GoBytes(unsafe.Pointer(data), C.int(length))

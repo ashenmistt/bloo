@@ -65,6 +65,11 @@ type Pane struct {
 	// goroutine, per spec.
 	inboxMu sync.Mutex
 	inbox   []byte
+	replay  int // leading bytes of inbox that are history, see FeedReplay
+
+	// restored panes existed before this client attached, so their replay
+	// is history. A new pane's holds its shell's first live output.
+	restored bool
 }
 
 // QueueOutput is safe to call from any goroutine; it just appends to
@@ -79,14 +84,23 @@ func (p *Pane) QueueOutput(data []byte) {
 	p.inboxMu.Unlock()
 }
 
-// takeInbox hands over ownership of all currently queued bytes,
-// resetting the inbox. Must only be called from the main goroutine.
-func (p *Pane) takeInbox() []byte {
+// QueueReplay queues output from before this client attached.
+func (p *Pane) QueueReplay(data []byte) {
 	p.inboxMu.Lock()
-	data := p.inbox
-	p.inbox = nil
+	p.inbox = append(p.inbox, data...)
+	p.replay = len(p.inbox)
 	p.inboxMu.Unlock()
-	return data
+}
+
+// takeInbox hands over ownership of all currently queued bytes, the first
+// replay of which are history, resetting the inbox. Must only be called
+// from the main goroutine.
+func (p *Pane) takeInbox() (data []byte, replay int) {
+	p.inboxMu.Lock()
+	defer p.inboxMu.Unlock()
+	data, replay = p.inbox, p.replay
+	p.inbox, p.replay = nil, 0
+	return data, replay
 }
 
 // How far from its target a spring may stop without anyone noticing.
@@ -179,6 +193,13 @@ func (p *Pane) Feed(data []byte) {
 		return
 	}
 	p.Term.Write(data)
+	p.Dirty = true
+}
+
+// FeedReplay is Feed for history: its queries were answered long ago, and
+// answering again would type the reply into whatever runs now.
+func (p *Pane) FeedReplay(data []byte) {
+	vt.WriteReplay(p.Term, data)
 	p.Dirty = true
 }
 

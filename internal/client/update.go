@@ -159,14 +159,19 @@ func (c *Client) parsePanes(budget time.Duration) time.Duration {
 		if time.Since(start) >= budget {
 			break
 		}
-		data := p.takeInbox()
+		data, replay := p.takeInbox()
 		if len(data) == 0 {
 			continue
 		}
 		offset := 0
 		for offset < len(data) {
 			end := min(offset+parseChunkSize, len(data))
-			p.Feed(data[offset:end])
+			if offset < replay {
+				end = min(end, replay)
+				p.FeedReplay(data[offset:end])
+			} else {
+				p.Feed(data[offset:end])
+			}
 			offset = end
 			if time.Since(start) >= budget {
 				break
@@ -178,6 +183,7 @@ func (c *Client) parsePanes(budget time.Duration) time.Duration {
 			leftover := data[offset:]
 			p.inboxMu.Lock()
 			p.inbox = append(leftover, p.inbox...)
+			p.replay = max(replay-offset, 0)
 			p.inboxMu.Unlock()
 		}
 	}
