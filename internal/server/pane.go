@@ -37,7 +37,15 @@ type Pane struct {
 	target     *connWriter
 
 	ptmx *os.File
-	cmd  *exec.Cmd
+
+	// Input waits here for writeLoop: a program that isn't reading blocks
+	// writes to its PTY, and must not hold up the connection.
+	inMu    sync.Mutex
+	inBuf   []byte
+	inReady chan struct{} // capacity 1
+	done    chan struct{} // closed once the process has exited
+
+	cmd *exec.Cmd
 
 	onExit func(exitCode int) // called once, after the process has exited
 }
@@ -73,8 +81,11 @@ func spawnPane(id uint32, workspace int, cwd string, cols, rows int, ringCapacit
 		ring:      NewRingBuffer(ringCapacity),
 		ptmx:      ptmx,
 		cmd:       cmd,
+		inReady:   make(chan struct{}, 1),
+		done:      make(chan struct{}),
 	}
 	go p.readLoop()
+	go p.writeLoop()
 	return p, nil
 }
 
@@ -102,9 +113,32 @@ func (p *Pane) Signal(sig os.Signal) error {
 	return p.cmd.Process.Signal(sig)
 }
 
-// Input writes raw bytes to the pty, untouched.
-func (p *Pane) Input(raw []byte) (int, error) {
-	return p.ptmx.Write(raw)
+// Input queues raw bytes for the pty, untouched. It never blocks.
+func (p *Pane) Input(raw []byte) {
+	p.inMu.Lock()
+	p.inBuf = append(p.inBuf, raw...)
+	p.inMu.Unlock()
+	select {
+	case p.inReady <- struct{}{}:
+	default:
+	}
+}
+
+func (p *Pane) writeLoop() {
+	for {
+		select {
+		case <-p.inReady:
+		case <-p.done:
+			return
+		}
+		p.inMu.Lock()
+		buf := p.inBuf
+		p.inBuf = nil
+		p.inMu.Unlock()
+		if _, err := p.ptmx.Write(buf); err != nil {
+			return
+		}
+	}
 }
 
 func (p *Pane) readLoop() {
@@ -128,38 +162,31 @@ func (p *Pane) readLoop() {
 // old/new target, or vice versa).
 func (p *Pane) absorb(chunk []byte) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.ring.Write(chunk)
 	p.coalBuf = append(p.coalBuf, chunk...)
-	var flushData []byte
-	var target *connWriter
 	if len(p.coalBuf) >= coalesceMaxBytes {
-		flushData = p.coalBuf
-		p.coalBuf = nil
 		if p.coalTimer != nil {
 			p.coalTimer.Stop()
-			p.coalTimer = nil
 		}
-		target = p.target
+		p.flushLocked()
 	} else if p.coalTimer == nil {
 		p.coalTimer = time.AfterFunc(coalesceMaxDelay, p.onCoalesceTimer)
-	}
-	p.mu.Unlock()
-
-	if flushData != nil && target != nil {
-		target.TryData(proto.MsgOutput, proto.EncodeData(p.ID, flushData))
 	}
 }
 
 func (p *Pane) onCoalesceTimer() {
 	p.mu.Lock()
-	flushData := p.coalBuf
-	p.coalBuf = nil
-	p.coalTimer = nil
-	target := p.target
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	p.flushLocked()
+}
 
-	if len(flushData) > 0 && target != nil {
-		target.TryData(proto.MsgOutput, proto.EncodeData(p.ID, flushData))
+// flushLocked sends the coalesced output. Holding mu keeps chunks in order.
+func (p *Pane) flushLocked() {
+	data := p.coalBuf
+	p.coalBuf, p.coalTimer = nil, nil
+	if len(data) > 0 && p.target != nil {
+		p.target.TryData(proto.MsgOutput, proto.EncodeData(p.ID, data))
 	}
 }
 
@@ -170,8 +197,12 @@ func (p *Pane) onCoalesceTimer() {
 // chunk absorbed before this call sees the old target; any chunk
 // absorbed after sees newTarget. No chunk can be double-delivered or
 // dropped across the switch.
+//
+// SendControl can wait on a slow client, so whoever replaces a connection
+// must close it before taking any pane's mu.
 func (p *Pane) attachTo(newTarget *connWriter) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.coalTimer != nil {
 		p.coalTimer.Stop()
 		p.coalTimer = nil
@@ -179,8 +210,6 @@ func (p *Pane) attachTo(newTarget *connWriter) {
 	p.coalBuf = nil
 	snapshot := p.ring.Snapshot()
 	p.target = newTarget
-	p.mu.Unlock()
-
 	newTarget.SendControl(proto.MsgReplay, proto.EncodeData(p.ID, snapshot))
 }
 
@@ -196,6 +225,7 @@ func (p *Pane) detach(cw *connWriter) {
 
 func (p *Pane) finish() {
 	_ = p.cmd.Wait()
+	close(p.done)
 	code := 0
 	if p.cmd.ProcessState != nil {
 		code = p.cmd.ProcessState.ExitCode()

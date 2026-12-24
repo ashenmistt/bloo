@@ -168,10 +168,10 @@ func (s *Server) handleConn(conn net.Conn) {
 			cw = newConnWriter(conn, 256)
 
 			if old := session.setAttached(cw); old != nil {
+				old.Close() // first, see attachTo
 				for _, p := range session.allPanesForDetach() {
 					p.detach(old)
 				}
-				old.Close()
 			}
 
 			panes, layout := session.snapshotForAttach()
@@ -227,7 +227,7 @@ func (s *Server) handleConn(conn net.Conn) {
 				continue
 			}
 			if p, ok := session.pane(paneID); ok {
-				_, _ = p.Input(raw)
+				p.Input(raw)
 			}
 
 		case proto.MsgResize:
