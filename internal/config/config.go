@@ -169,6 +169,12 @@ func easySpring() *SpringParams {
 	return &SpringParams{Stiffness: 238.1191, Damping: 24.21279333}
 }
 
+// glideSpring is easySpring with overshoot cut to 0.2%: a tiled pane that
+// overshoots like a floating one gets clipped by the window edge.
+func glideSpring() *SpringParams {
+	return &SpringParams{Stiffness: 238.1191, Damping: 27.8}
+}
+
 // Default returns Bloo's built-in defaults, used whenever the config
 // file is missing or a key is unset within it.
 func Default() *Config {
@@ -227,11 +233,11 @@ func Default() *Config {
 				EventOpenFade:  {Curve: "almost_linear", Ms: 200},
 				EventClose:     {Curve: "easeInOut", Ms: 260},
 				EventCloseFade: {Curve: "almost_linear", Ms: 240},
-				EventMove:      {Spring: easySpring()},
+				EventMove:      {Spring: glideSpring()},
 				EventFocus:     {Curve: "easeOutQuint", Ms: 400},
-				EventSwap:      {Spring: easySpring()},
-				EventResize:    {Spring: easySpring()},
-				EventZoom:      {Spring: easySpring()},
+				EventSwap:      {Spring: glideSpring()},
+				EventResize:    {Spring: glideSpring()},
+				EventZoom:      {Spring: glideSpring()},
 				EventWorkspace: {Spring: easySpring()},
 			},
 			OpenScale:  0.87,
