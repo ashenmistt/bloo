@@ -119,7 +119,7 @@ func New(cfg *config.Config, socketPath, sessionName string) (*Client, error) {
 		workspaces: make(map[int]*layout.Node), zoomed: make(map[int]uint32),
 		lastFocus:        make(map[int]uint32),
 		currentWorkspace: 1,
-		dispatcher:       NewDispatcher(),
+		dispatcher:       NewDispatcher(cfg),
 		sessionName:      sessionName,
 		startedAt:        time.Now(),
 		winW:             1280, winH: 800,
