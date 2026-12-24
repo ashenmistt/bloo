@@ -101,6 +101,10 @@ func (c *Client) Update(dt time.Duration) (stillAnimating bool) {
 		stillAnimating = true
 	}
 
+	if c.updateHint(dt) {
+		stillAnimating = true
+	}
+
 	// Last, so the trail follows the cursor to where this frame draws it.
 	if c.updateCursorTrail(dt) {
 		stillAnimating = true

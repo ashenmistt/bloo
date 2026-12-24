@@ -131,6 +131,7 @@ type Client struct {
 	pending    []pendingSplit
 
 	transition *wsTransition
+	hint       emptyHint
 
 	trail     cursorTrail
 	trailWarm bool // see drawCursorTrail

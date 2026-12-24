@@ -34,6 +34,7 @@ func (c *Client) Draw(screen *ebiten.Image) (renderTime time.Duration) {
 	} else {
 		c.drawPanes(screen, c.appendWorkspacePanes(nil, c.currentWorkspace, 0))
 	}
+	c.drawHint(screen)
 
 	return renderTime
 }
