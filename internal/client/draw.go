@@ -8,11 +8,9 @@ import (
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/hajimehoshi/ebiten/v2/vector"
 
 	"bloo/internal/config"
 	"bloo/internal/render"
-	"bloo/internal/vt"
 )
 
 // Draw composites every visible pane onto screen and returns how long
@@ -118,7 +116,7 @@ func (c *Client) drawPanes(screen *ebiten.Image, panes []placedPane) {
 	}
 
 	for _, p := range panes {
-		if p.ID == c.focused && !p.Term.CursorHidden() {
+		if p.ID == c.focused {
 			c.drawCursorTrail(screen, p.Pane, p.xOffset)
 			c.drawCursor(screen, p.Pane, p.xOffset)
 		}
@@ -162,70 +160,6 @@ func (c *Client) ensureShadowScratch(w, h int) {
 		c.shadowScratch.Deallocate()
 	}
 	c.shadowScratch = ebiten.NewImageWithOptions(image.Rect(0, 0, w, h), &ebiten.NewImageOptions{Unmanaged: true})
-}
-
-// paneScaleCenter returns the center point and current Scale factor a
-// pane's body is drawn around (see render.DrawPane), so the cursor and
-// its trail — drawn separately via plain vector primitives, not
-// render.DrawPane's shaders — can be scaled in lockstep with the pane
-// around that same point instead of computing their own transform.
-func paneScaleCenter(p *Pane, xOffset float64) (cx, cy, scale float64) {
-	cx = p.X.Value() + xOffset + p.W.Value()/2
-	cy = p.Y.Value() + p.H.Value()/2
-	return cx, cy, p.Scale.Value()
-}
-
-func (c *Client) drawCursorTrail(screen *ebiten.Image, p *Pane, xOffset float64) {
-	if len(p.CursorTrail) == 0 {
-		return
-	}
-	cw, ch := p.Texture.CellSize()
-	centerX, centerY, scale := paneScaleCenter(p, xOffset)
-	r, g, b, _ := parseHexColor(c.cfg.Border.FocusedColor).RGBA()
-	for _, s := range p.CursorTrail {
-		t := 1 - s.age/cursorTrailLifetime // 1 = just recorded, 0 = about to expire
-		if t <= 0 {
-			continue
-		}
-		// color.RGBA's fields are alpha-premultiplied by convention, so
-		// the RGB channels must be scaled down along with A, not left
-		// at full brightness with only A reduced.
-		af := t * 0.35
-		faded := color.RGBA{
-			R: uint8(float64(r>>8) * af), G: uint8(float64(g>>8) * af), B: uint8(float64(b>>8) * af),
-			A: uint8(af * 0xff),
-		}
-		px, py := render.CenterScalePoint(centerX, centerY, scale, p.X.Value()+xOffset+s.x, p.Y.Value()+s.y)
-		vector.FillRect(screen, float32(px), float32(py), float32(cw*scale), float32(ch*scale), faded, false)
-	}
-}
-
-func (c *Client) drawCursor(screen *ebiten.Image, p *Pane, xOffset float64) {
-	cw, ch := p.Texture.CellSize()
-	centerX, centerY, scale := paneScaleCenter(p, xOffset)
-	cx, cy := render.CenterScalePoint(centerX, centerY, scale, p.X.Value()+xOffset+p.CursorX.Value(), p.Y.Value()+p.CursorY.Value())
-	cw, ch = cw*scale, ch*scale
-	// A fixed "2" was a 2-physical-pixel-wide stroke on a standard-DPI
-	// display but a relatively hairline-thin one once everything else
-	// renders at native Retina resolution; scale and snap it to a whole
-	// pixel like every other stroke width in this renderer.
-	strokeW := float32(math.Max(math.Round(2*c.scale*scale), 1))
-
-	style, _ := p.Term.CursorStyle()
-	clr := parseHexColor(c.cfg.Border.FocusedColor)
-
-	switch style {
-	case vt.CursorUnderline:
-		y := float32(cy) + float32(ch) - strokeW
-		vector.StrokeLine(screen, float32(cx), y, float32(cx+cw), y, strokeW, clr, false)
-	case vt.CursorBar:
-		vector.StrokeLine(screen, float32(cx), float32(cy), float32(cx), float32(cy+ch), strokeW, clr, false)
-	default: // CursorBlock
-		var cs ebiten.ColorScale
-		cs.ScaleWithColor(clr)
-		cs.ScaleAlpha(0.5)
-		vector.FillRect(screen, float32(cx), float32(cy), float32(cw), float32(ch), clr, false)
-	}
 }
 
 // windowBackgroundColor is what shows in the gaps between panes. At the

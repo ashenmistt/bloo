@@ -173,9 +173,6 @@ func TestScene(t *testing.T) {
 	closing.Opacity.Jump(0.5)
 	closing.Scale.Jump(0.93)
 	c.closing[3] = true
-	c.panes[1].SyncCursorTarget()
-	c.panes[1].CursorX.Jump(c.panes[1].CursorX.Target())
-	c.panes[1].CursorY.Jump(c.panes[1].CursorY.Target())
 	img := c.drawPixels()
 
 	for name, wallpaper := range map[string]func(x, y float64) [3]float64{
