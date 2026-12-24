@@ -29,12 +29,23 @@ func newAnimFromSpec(initial float64, spec config.EventSpec) *anim.AnimatedValue
 	return anim.NewBezier(initial, spec.Curve, spec.Duration.Seconds())
 }
 
-func reconfigure(a *anim.AnimatedValue, spec config.EventSpec) {
+// retarget configures a's curve/spring from spec and retargets it to
+// target — unless animations are disabled (Config.Animation.Enabled ==
+// false), in which case it jumps straight to target instead. Every
+// animated transition in the app (pane open/close, layout glides,
+// focus/border fades, workspace slides, ...) funnels through here, so
+// this is the one place that needs to know about the toggle.
+func (c *Client) retarget(a *anim.AnimatedValue, spec config.EventSpec, target float64) {
+	if !c.cfg.Animation.Enabled {
+		a.Jump(target)
+		return
+	}
 	if spec.UseSpring {
 		a.ReconfigureSpring(spec.Spring)
 	} else {
 		a.Reconfigure(spec.Curve, spec.Duration.Seconds())
 	}
+	a.SetTarget(target)
 }
 
 type pendingSplit struct {
@@ -290,12 +301,14 @@ func (c *Client) handlePaneCreated(id uint32) {
 
 	c.animateLayoutChange(ps.workspace, config.EventOpen)
 	p.Opacity.Jump(0)
-	p.Scale.Jump(0.92)
+	// 0.87, matching the spec's open-pop scale, not the smaller 0.92
+	// this used to carry: Scale was computed but never actually drawn
+	// until now (see render.DrawPane), so this value never had a
+	// visible effect to tune against before.
+	p.Scale.Jump(0.87)
 	spec := c.cfg.Resolve(config.EventOpen)
-	reconfigure(p.Opacity, spec)
-	reconfigure(p.Scale, spec)
-	p.Opacity.SetTarget(1)
-	p.Scale.SetTarget(1)
+	c.retarget(p.Opacity, spec, 1)
+	c.retarget(p.Scale, spec, 1)
 
 	if ps.workspace == c.currentWorkspace {
 		c.focused = id
@@ -363,10 +376,12 @@ func (c *Client) removePaneFromTree(id uint32) {
 
 	c.closing[id] = true
 	spec := c.cfg.Resolve(config.EventClose)
-	reconfigure(p.Opacity, spec)
-	reconfigure(p.Scale, spec)
-	p.Opacity.SetTarget(0)
-	p.Scale.SetTarget(0.94)
+	c.retarget(p.Opacity, spec, 0)
+	// A bit less dramatic than the open pop's 0.87 (not 0.94's old
+	// value, same reasoning as handlePaneCreated): close plays over a
+	// shorter, snappier curve, where shrinking as far as open's 0.87
+	// read as too abrupt once Scale actually rendered.
+	c.retarget(p.Scale, spec, 0.90)
 
 	newTree, err := layout.Close(c.workspaces[ws], id)
 	if err == nil {
@@ -396,20 +411,25 @@ func (c *Client) ActionFocusDir(dir layout.Direction) {
 func (c *Client) setFocus(id uint32) {
 	if old := c.focusedPane(); old != nil {
 		spec := c.cfg.Resolve(config.EventFocus)
-		reconfigure(old.BorderFocus, spec)
-		old.BorderFocus.SetTarget(0)
+		c.retarget(old.BorderFocus, spec, 0)
 	}
 	c.focused = id
 	c.lastFocus[c.currentWorkspace] = id
 	if p := c.focusedPane(); p != nil {
 		spec := c.cfg.Resolve(config.EventFocus)
-		reconfigure(p.BorderFocus, spec)
-		p.BorderFocus.SetTarget(1)
+		c.retarget(p.BorderFocus, spec, 1)
 
-		pulseSeconds := float64(c.cfg.Border.FocusPulseMs) / 1000
-		p.PulseGlow.Jump(1)
-		p.PulseGlow.Reconfigure(anim.Snappy, pulseSeconds)
-		p.PulseGlow.SetTarget(0)
+		// Not a config-resolved event (no curve/duration to disable),
+		// but the same "animations off" toggle should still suppress
+		// this brief flare-and-decay, not just eased SetTarget calls.
+		if !c.cfg.Animation.Enabled {
+			p.PulseGlow.Jump(0)
+		} else {
+			pulseSeconds := float64(c.cfg.Border.FocusPulseMs) / 1000
+			p.PulseGlow.Jump(1)
+			p.PulseGlow.Reconfigure(anim.Snappy, pulseSeconds)
+			p.PulseGlow.SetTarget(0)
+		}
 	}
 }
 
@@ -467,7 +487,11 @@ func (c *Client) ActionSwitchWorkspace(n int) {
 	}
 	spec := c.cfg.Resolve(config.EventWorkspace)
 	prog := newAnimFromSpec(0, spec)
-	prog.SetTarget(1)
+	if c.cfg.Animation.Enabled {
+		prog.SetTarget(1)
+	} else {
+		prog.Jump(1)
+	}
 	c.transition = &wsTransition{from: c.currentWorkspace, to: n, progress: prog, direction: direction}
 
 	c.currentWorkspace = n
@@ -599,11 +623,9 @@ func (c *Client) animateLayoutChange(ws int, eventName string) {
 		for id, p := range c.panesInWorkspace(ws) {
 			if id == zoomedID {
 				c.retargetPane(p, full, spec)
-				reconfigure(p.Opacity, spec)
-				p.Opacity.SetTarget(1)
+				c.retarget(p.Opacity, spec, 1)
 			} else {
-				reconfigure(p.Opacity, spec)
-				p.Opacity.SetTarget(0)
+				c.retarget(p.Opacity, spec, 0)
 			}
 		}
 		return
@@ -613,21 +635,16 @@ func (c *Client) animateLayoutChange(ws int, eventName string) {
 	for id, p := range c.panesInWorkspace(ws) {
 		if r, ok := rects[id]; ok {
 			c.retargetPane(p, r, spec)
-			reconfigure(p.Opacity, spec)
-			p.Opacity.SetTarget(1)
+			c.retarget(p.Opacity, spec, 1)
 		}
 	}
 }
 
 func (c *Client) retargetPane(p *Pane, r layout.Rect, spec config.EventSpec) {
-	reconfigure(p.X, spec)
-	reconfigure(p.Y, spec)
-	reconfigure(p.W, spec)
-	reconfigure(p.H, spec)
-	p.X.SetTarget(r.X)
-	p.Y.SetTarget(r.Y)
-	p.W.SetTarget(r.W)
-	p.H.SetTarget(r.H)
+	c.retarget(p.X, spec, r.X)
+	c.retarget(p.Y, spec, r.Y)
+	c.retarget(p.W, spec, r.W)
+	c.retarget(p.H, spec, r.H)
 }
 
 func (c *Client) recomputeAllRects(jump bool) {
