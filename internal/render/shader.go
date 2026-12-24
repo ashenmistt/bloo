@@ -363,9 +363,22 @@ func DrawPaneShadow(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, blend 
 // BlendMax is a blend where both the RGB and alpha operations take the
 // max of source and destination — see DrawPaneShadow's doc comment for
 // why accumulating shadows needs this instead of ordinary alpha-over.
+// Both factors must be BlendFactorOne: Ebitengine's zero-value
+// BlendFactorDefault resolves the destination factor to
+// BlendFactorOneMinusSourceAlpha (the default alpha-over blend), which
+// would silently scale dst down by (1-srcAlpha) before the max — making
+// this order-dependent and able to undershoot the true max whenever a
+// weaker shadow is drawn over an already-stronger one (e.g. dst=0.9,
+// src=0.1 would compute max(0.1, 0.9*0.9)=0.81, not 0.9). With both
+// factors at One, the result is the textbook commutative,
+// order-independent max(src, dst).
 var BlendMax = ebiten.Blend{
-	BlendOperationRGB:   ebiten.BlendOperationMax,
-	BlendOperationAlpha: ebiten.BlendOperationMax,
+	BlendFactorSourceRGB:        ebiten.BlendFactorOne,
+	BlendFactorSourceAlpha:      ebiten.BlendFactorOne,
+	BlendFactorDestinationRGB:   ebiten.BlendFactorOne,
+	BlendFactorDestinationAlpha: ebiten.BlendFactorOne,
+	BlendOperationRGB:           ebiten.BlendOperationMax,
+	BlendOperationAlpha:         ebiten.BlendOperationMax,
 }
 
 func colorToFloats(c color.Color) [4]float32 {
