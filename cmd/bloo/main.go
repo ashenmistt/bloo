@@ -147,13 +147,6 @@ func (g *game) Update() error {
 	dt = min(dt, maxFrameDT)
 	g.lastUpdateAt = now
 
-	if isCmdShiftPJustPressed() {
-		g.hudVisible = !g.hudVisible
-		if g.hudVisible {
-			g.monitor.ResetDropped()
-		}
-	}
-
 	g.pollWindowDrag()
 	g.pollMouse()
 
@@ -265,9 +258,8 @@ func (g *game) pollMouse() {
 	}
 
 	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) && y >= g.scaledDragRegionHeight() {
-		if !g.client.SendMouseEvent(input.MousePress, input.MouseLeft, fx, fy, mods) {
-			g.client.FocusAt(fx, fy)
-		}
+		g.client.FocusAt(fx, fy)
+		g.client.SendMouseEvent(input.MousePress, input.MouseLeft, fx, fy, mods)
 	}
 	if inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonLeft) {
 		g.client.SendMouseEvent(input.MouseRelease, input.MouseLeft, fx, fy, mods)
@@ -282,12 +274,6 @@ func (g *game) pollMouse() {
 		}
 		g.client.SendMouseEvent(input.MouseWheel, button, fx, fy, mods)
 	}
-}
-
-func isCmdShiftPJustPressed() bool {
-	cmd := ebiten.IsKeyPressed(ebiten.KeyMeta)
-	shift := ebiten.IsKeyPressed(ebiten.KeyShift)
-	return cmd && shift && inpututil.IsKeyJustPressed(ebiten.KeyP)
 }
 
 // drawHUD's position is scaled by g.scale so it sits a consistent
