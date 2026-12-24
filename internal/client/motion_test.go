@@ -774,3 +774,26 @@ func TestLastPaneThenNewPane(t *testing.T) {
 	c.ActionClosePane()
 	until("the end", func() bool { return gone() && !c.online })
 }
+
+func TestZoomSurvivesReattach(t *testing.T) {
+	s := newSim(t)
+	tree := &layout.Node{Ratio: 0.5, First: layout.NewLeaf(1), Second: layout.NewLeaf(2)}
+	s.c.handleAttachOk(proto.AttachOk{
+		LayoutBlob: encodeLayoutBlob(map[int]*layout.Node{1: tree}, map[int]uint32{1: 2}),
+		Panes:      []proto.PaneInfo{{ID: 1, Workspace: 1, Cols: 80, Rows: 24}, {ID: 2, Workspace: 1, Cols: 80, Rows: 24}},
+	})
+	if s.c.zoomed[1] != 2 || s.c.focused != 2 {
+		t.Fatalf("zoomed = %v, focused = %d, want pane 2 for both", s.c.zoomed, s.c.focused)
+	}
+}
+
+func TestFailedSpawnBringsBackHint(t *testing.T) {
+	s := newSim(t)
+	s.c.ActionNewPane() // the server never answers
+	for range 120 * 7 {
+		s.step(time.Second / 120)
+	}
+	if s.c.hint.alpha.Value() == 0 {
+		t.Fatal("no pane and no hint: the window is invisible")
+	}
+}

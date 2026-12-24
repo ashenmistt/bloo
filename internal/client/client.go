@@ -641,6 +641,9 @@ func (c *Client) setFocus(id uint32, pulse bool) {
 
 // focusFor is the pane to focus on arriving at ws.
 func (c *Client) focusFor(ws int) uint32 {
+	if z := c.zoomed[ws]; containsPane(c.workspaces[ws], z) {
+		return z // focusing any other pane would unzoom it
+	}
 	if last := c.lastFocus[ws]; containsPane(c.workspaces[ws], last) {
 		return last
 	}

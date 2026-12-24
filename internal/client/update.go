@@ -67,6 +67,7 @@ func (c *Client) Update(dt time.Duration) (stillAnimating bool) {
 	// this frame, and after an idle gap it is stale, so an animation that
 	// starts now must first be drawn at exactly its starting point.
 	c.advance(dt.Seconds())
+	c.dropStalePending()
 
 	for _, action := range c.dispatcher.Poll(now) {
 		c.dispatch(action)
