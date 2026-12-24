@@ -32,16 +32,6 @@ type game struct {
 	// the dragRegionHeight constant) must convert through it explicitly.
 	scale float64
 
-	// menuFixed becomes true once platform.ClearQuitShortcut has
-	// confirmed it found and cleared the Quit item's key equivalent.
-	// GLFW installs its default Cocoa menu asynchronously relative to
-	// our Update loop, so the very first call(s) can run before that
-	// menu (or its Quit item) exists yet; retrying every frame until it
-	// reports success avoids a silent one-shot no-op racing GLFW's own
-	// setup.
-	menuFixed      bool
-	menuFixAttempt int
-
 	monitor      *hud.Monitor
 	hudVisible   bool
 	lastFrameAt  time.Time
@@ -140,11 +130,6 @@ func newGame(cl *client.Client, perfLogPath string) *game {
 const maxFrameDT = 50 * time.Millisecond
 
 func (g *game) Update() error {
-	if !g.menuFixed && g.menuFixAttempt < 180 {
-		g.menuFixed = platform.ClearQuitShortcut()
-		g.menuFixAttempt++
-	}
-
 	now := time.Now()
 	dt := now.Sub(g.lastUpdateAt)
 	if dt > maxFrameDT {
@@ -403,6 +388,8 @@ func main() {
 	// win with no behavior to adjust elsewhere.
 	ebiten.SetTPS(ebiten.SyncWithFPS)
 	ebiten.SetWindowDecorated(false) // no native titlebar; see game.pollWindowDrag for the replacement
+
+	platform.StartClearingQuitShortcut()
 
 	g := newGame(cl, *perfLog)
 	if err := ebiten.RunGameWithOptions(g, &ebiten.RunGameOptions{ScreenTransparent: true}); err != nil {
