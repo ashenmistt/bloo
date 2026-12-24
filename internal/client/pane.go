@@ -121,8 +121,6 @@ const (
 // io.Pipe) — see the package doc on Terminal.Read.
 func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render.Atlas, x, y, w, h float64, cfg *config.Config, scale float64, sendInput func([]byte)) *Pane {
 	term := vt.NewGhosttyTerminal(cols, rows)
-	term.SetDefaultColors(parseHexColor(cfg.Colors.Background), parseHexColor(cfg.Colors.Foreground))
-	term.SetPalette(parsePalette(cfg.Colors.Palette))
 	padding, lineThickness := paneTextureMetrics(cfg, scale)
 	p := &Pane{
 		ID: id, Workspace: workspace, Cwd: cwd,
@@ -137,6 +135,7 @@ func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render
 		PulseGlow:   anim.NewBezier(0, anim.Snappy, 0).Rest(alphaRest).Range(0, 1),
 		Dirty:       true,
 	}
+	p.applyColors(cfg)
 	term.SetCallbacks(vt.Callbacks{
 		Title:                 func(s string) { p.title = s },
 		ApplicationCursorKeys: func(e bool) { p.ApplicationCursorKeys = e },
@@ -145,6 +144,12 @@ func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render
 	})
 	go p.drainQueryReplies(sendInput)
 	return p
+}
+
+func (p *Pane) applyColors(cfg *config.Config) {
+	p.Term.SetDefaultColors(parseHexColor(cfg.Colors.Background), parseHexColor(cfg.Colors.Foreground))
+	p.Term.SetPalette(parsePalette(cfg.Colors.Palette))
+	p.Dirty = true
 }
 
 // paneTextureMetrics derives a pane texture's padding and hairline

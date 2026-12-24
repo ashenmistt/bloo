@@ -966,6 +966,22 @@ func (c *Client) rescale(scale float64) {
 	log.Printf("bloo: rescale: scale=%v fontSize=%v cellW=%v cellH=%v", scale, math.Round(c.cfg.Font.Size*scale), cw, ch)
 }
 
+// SetConfig applies a changed config to everything already open. It is
+// safe to call from any goroutine.
+func (c *Client) SetConfig(cfg *config.Config) {
+	c.enqueueControl(func() {
+		c.cfg = cfg
+		c.dispatcher = NewDispatcher(cfg)
+		c.rescale(c.scale)
+		for _, p := range c.panes {
+			p.applyColors(cfg)
+		}
+		for ws := range c.workspaces {
+			c.applyLayout(ws, config.EventResize)
+		}
+	})
+}
+
 func containsPane(n *layout.Node, id uint32) bool {
 	if n == nil {
 		return false

@@ -348,22 +348,22 @@ func main() {
 	if err != nil {
 		log.Fatalf("bloo: loading config: %v", err)
 	}
-	if w, err := config.WatchFile(cfgPath, 200*time.Millisecond, func(newCfg *config.Config, err error) {
-		if err != nil {
-			log.Printf("bloo: config reload: %v", err)
-			return
-		}
-		*cfg = *newCfg
-	}); err == nil {
-		defer w.Close()
-	}
-
 	cl, err := client.New(cfg, socketPath, *sessionFlag)
 	if err != nil {
 		stopDemo()
 		log.Fatalf("bloo: %v", err)
 	}
 	defer cl.Close()
+
+	if w, err := config.WatchFile(cfgPath, 200*time.Millisecond, func(newCfg *config.Config, err error) {
+		if err != nil {
+			log.Printf("bloo: config reload: %v", err)
+			return
+		}
+		cl.SetConfig(newCfg)
+	}); err == nil {
+		defer w.Close()
+	}
 
 	ebiten.SetWindowSize(1280, 800)
 	ebiten.SetWindowTitle("Bloo")

@@ -398,6 +398,7 @@ func (t *ghosttyTerminal) ForegroundColor() color.Color {
 
 func (t *ghosttyTerminal) SetDefaultColors(bg, fg color.Color) {
 	t.defaultBg, t.defaultFg = bg, fg
+	t.snapshotStale = true // cells hold resolved colors
 	bgRGB := toGhosttyRGB(bg)
 	fgRGB := toGhosttyRGB(fg)
 	C.ghostty_terminal_set(t.t, C.GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, unsafe.Pointer(&bgRGB))
@@ -405,6 +406,7 @@ func (t *ghosttyTerminal) SetDefaultColors(bg, fg color.Color) {
 }
 
 func (t *ghosttyTerminal) SetPalette(ansi [16]color.Color) {
+	t.snapshotStale = true
 	var palette [256]C.GhosttyColorRgb
 	C.ghostty_terminal_get(t.t, C.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT, unsafe.Pointer(&palette[0]))
 	for i, c := range ansi {
