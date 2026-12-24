@@ -88,24 +88,10 @@ func (c *Client) Update(dt time.Duration) (stillAnimating bool) {
 		p.Scale.Advance(dtSec)
 		p.BorderFocus.Advance(dtSec)
 		p.PulseGlow.Advance(dtSec)
-		p.SyncCursorTarget()
-		p.CursorX.Advance(dtSec)
-		p.CursorY.Advance(dtSec)
-		p.recordCursorTrailSample(dtSec)
 
 		if !p.X.Done() || !p.Y.Done() || !p.W.Done() || !p.H.Done() ||
 			!p.Opacity.Done() || !p.Scale.Done() || !p.BorderFocus.Done() ||
-			!p.PulseGlow.Done() || !p.CursorX.Done() || !p.CursorY.Done() ||
-			len(p.CursorTrail) > 0 {
-			// CursorTrail has its own check: recordCursorTrailSample only
-			// ages/prunes samples when Update runs, and Update only keeps
-			// running while something here is still "animating" — so a
-			// trail with unexpired samples must itself count as
-			// animating, or the app can go idle (cmd/bloo's
-			// FPSModeVsyncOffMinimum really does stop the render loop,
-			// not just throttle it) with 1-2 samples still mid-fade,
-			// freezing that frame on screen until the next keypress
-			// forces a redraw instead of the trail fading out on its own.
+			!p.PulseGlow.Done() {
 			stillAnimating = true
 		}
 	}
@@ -132,6 +118,9 @@ func (c *Client) Update(dt time.Duration) (stillAnimating bool) {
 		}
 	}
 
+	if c.updateCursorTrail(dt) {
+		stillAnimating = true
+	}
 	return stillAnimating
 }
 

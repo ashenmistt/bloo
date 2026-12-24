@@ -99,6 +99,9 @@ type Client struct {
 
 	transition *wsTransition
 
+	trail     cursorTrail
+	trailWarm bool // see drawCursorTrail
+
 	sessionName string
 
 	startedAt   time.Time
