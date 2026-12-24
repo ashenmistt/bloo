@@ -376,6 +376,16 @@ func main() {
 	ebiten.SetWindowTitle("Bloo")
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	ebiten.SetVsyncEnabled(true)
+	// Ebitengine defaults to 60 TPS (Update calls/sec), independent of
+	// the display's actual refresh rate: on a 120Hz/ProMotion display
+	// with vsync on, Draw would still run at 120Hz but every other
+	// frame would repeat the previous Update's animated values, capping
+	// animations at 60Hz-equivalent smoothness. SyncWithFPS ties Update
+	// to the real refresh rate instead; every AnimatedValue.Advance call
+	// already uses a real wall-clock dt (see Update's dt computation
+	// above), not an assumed fixed step, so this is a pure smoothness
+	// win with no behavior to adjust elsewhere.
+	ebiten.SetTPS(ebiten.SyncWithFPS)
 	ebiten.SetWindowDecorated(false) // no native titlebar; see game.pollWindowDrag for the replacement
 
 	g := newGame(cl, *perfLog)

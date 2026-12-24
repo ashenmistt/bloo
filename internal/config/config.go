@@ -89,8 +89,17 @@ type SpringParams struct {
 }
 
 type Animation struct {
-	Curves map[string][4]float64
-	Events map[string]Event
+	// Enabled toggles every eased transition in the app (pane open/close
+	// pop, layout glides, focus/border/glow fades, workspace slides,
+	// ...) on or off. When false, Config.Resolve's results are still
+	// computed normally, but every call site that resolves an event and
+	// retargets an AnimatedValue funnels through Client.retarget (see
+	// client.go), which jumps straight to the target instead of easing
+	// into it — so this is the one flag that needs checking, not
+	// something every call site special-cases.
+	Enabled bool
+	Curves  map[string][4]float64
+	Events  map[string]Event
 }
 
 type Config struct {
@@ -148,6 +157,7 @@ func Default() *Config {
 			PaneOpacity:   0.82,
 		},
 		Animation: Animation{
+			Enabled: true,
 			Curves: map[string][4]float64{
 				"snappy": {0.23, 1.0, 0.32, 1.0},
 				"bouncy": {0.05, 0.9, 0.1, 1.05},
@@ -229,8 +239,9 @@ type rawColors struct {
 }
 
 type rawAnimation struct {
-	Curves map[string][4]float64 `toml:"curves"`
-	Events map[string]rawEvent   `toml:"events"`
+	Enabled *bool                 `toml:"enabled"`
+	Curves  map[string][4]float64 `toml:"curves"`
+	Events  map[string]rawEvent   `toml:"events"`
 }
 
 type rawEvent struct {
@@ -352,6 +363,9 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 		}
 	}
 	if raw.Animation != nil {
+		if raw.Animation.Enabled != nil {
+			cfg.Animation.Enabled = *raw.Animation.Enabled
+		}
 		maps.Copy(cfg.Animation.Curves, raw.Animation.Curves)
 		for name, ev := range raw.Animation.Events {
 			merged := cfg.Animation.Events[name]

@@ -89,6 +89,8 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 			ShadowRadius:    c.cfg.Border.ShadowRadius * c.scale,
 			ShadowOffsetY:   c.cfg.Border.ShadowOffsetY * c.scale,
 			DeviceScale:     c.scale,
+			Scale:           p.Scale.Value(),
+			Filtering:       !p.Scale.Done(),
 		})
 
 		if id == c.focused && !p.Term.CursorHidden() {
@@ -98,11 +100,23 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 	}
 }
 
+// paneScaleCenter returns the center point and current Scale factor a
+// pane's body is drawn around (see render.DrawPane), so the cursor and
+// its trail — drawn separately via plain vector primitives, not
+// render.DrawPane's shaders — can be scaled in lockstep with the pane
+// around that same point instead of computing their own transform.
+func paneScaleCenter(p *Pane, xOffset float64) (cx, cy, scale float64) {
+	cx = p.X.Value() + xOffset + p.W.Value()/2
+	cy = p.Y.Value() + p.H.Value()/2
+	return cx, cy, p.Scale.Value()
+}
+
 func (c *Client) drawCursorTrail(screen *ebiten.Image, p *Pane, xOffset float64) {
 	if len(p.CursorTrail) == 0 {
 		return
 	}
 	cw, ch := p.Texture.CellSize()
+	centerX, centerY, scale := paneScaleCenter(p, xOffset)
 	r, g, b, _ := parseHexColor(c.cfg.Border.FocusedColor).RGBA()
 	for _, s := range p.CursorTrail {
 		t := 1 - s.age/cursorTrailLifetime // 1 = just recorded, 0 = about to expire
@@ -117,21 +131,21 @@ func (c *Client) drawCursorTrail(screen *ebiten.Image, p *Pane, xOffset float64)
 			R: uint8(float64(r>>8) * af), G: uint8(float64(g>>8) * af), B: uint8(float64(b>>8) * af),
 			A: uint8(af * 0xff),
 		}
-		px := p.X.Value() + xOffset + s.x
-		py := p.Y.Value() + s.y
-		vector.FillRect(screen, float32(px), float32(py), float32(cw), float32(ch), faded, false)
+		px, py := render.CenterScalePoint(centerX, centerY, scale, p.X.Value()+xOffset+s.x, p.Y.Value()+s.y)
+		vector.FillRect(screen, float32(px), float32(py), float32(cw*scale), float32(ch*scale), faded, false)
 	}
 }
 
 func (c *Client) drawCursor(screen *ebiten.Image, p *Pane, xOffset float64) {
 	cw, ch := p.Texture.CellSize()
-	cx := p.X.Value() + xOffset + p.CursorX.Value()
-	cy := p.Y.Value() + p.CursorY.Value()
+	centerX, centerY, scale := paneScaleCenter(p, xOffset)
+	cx, cy := render.CenterScalePoint(centerX, centerY, scale, p.X.Value()+xOffset+p.CursorX.Value(), p.Y.Value()+p.CursorY.Value())
+	cw, ch = cw*scale, ch*scale
 	// A fixed "2" was a 2-physical-pixel-wide stroke on a standard-DPI
 	// display but a relatively hairline-thin one once everything else
 	// renders at native Retina resolution; scale and snap it to a whole
 	// pixel like every other stroke width in this renderer.
-	strokeW := float32(math.Max(math.Round(2*c.scale), 1))
+	strokeW := float32(math.Max(math.Round(2*c.scale*scale), 1))
 
 	style, _ := p.Term.CursorStyle()
 	clr := parseHexColor(c.cfg.Border.FocusedColor)

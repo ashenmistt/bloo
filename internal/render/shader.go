@@ -135,10 +135,30 @@ var Radius float
 var Brightness float
 var Saturation float
 var DeviceScale float
+// Filtering selects manual bilinear sampling (see bilinearAt) over the
+// default exact nearest-texel fetch. Ebitengine's Kage shaders have no
+// built-in linear sampler (imageSrc0At always rounds to the nearest
+// texel) — fine, and exactly what keeps glyphs crisp, when the content
+// is drawn 1:1, but Pane.Scale's open/close pop briefly draws this
+// texture onto a differently-sized quad, where nearest sampling would
+// look blocky. Nonzero while that animation is in flight; 0 at rest.
+var Filtering float
 
 func roundedBoxSDF(p vec2, b vec2, r float) float {
 	q := abs(p) - b + vec2(r, r)
 	return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0, 0))) - r
+}
+
+func bilinearAt(pos vec2) vec4 {
+	base := floor(pos)
+	f := fract(pos)
+	c00 := imageSrc0At(base)
+	c10 := imageSrc0At(base + vec2(1, 0))
+	c01 := imageSrc0At(base + vec2(0, 1))
+	c11 := imageSrc0At(base + vec2(1, 1))
+	top := mix(c00, c10, f.x)
+	bottom := mix(c01, c11, f.x)
+	return mix(top, bottom, f.y)
 }
 
 func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
@@ -146,7 +166,12 @@ func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
 	d := roundedBoxSDF(local-ClipSize*0.5, ClipSize*0.5, Radius)
 	edgeAlpha := 1.0 - smoothstep(-DeviceScale, 0.0, d)
 
-	base := imageSrc0At(srcPos) * color
+	var base vec4
+	if Filtering != 0 {
+		base = bilinearAt(srcPos) * color
+	} else {
+		base = imageSrc0At(srcPos) * color
+	}
 	gray := dot(base.rgb, vec3(0.299, 0.587, 0.114))
 	base.rgb = mix(vec3(gray, gray, gray), base.rgb, Saturation)
 	base.rgb *= Brightness
@@ -213,11 +238,41 @@ type PaneDraw struct {
 	// test), rather than silently rendering with zero antialiasing.
 	DeviceScale float64
 
+	// Scale is Pane.Scale's current value: a pop-in/pop-out multiplier
+	// (around the pane's own center) layered on top of X/Y/W/H, which
+	// stay the pane's real, settled layout rect. DrawPane scales the
+	// shadow, frame and content passes around that same center so all
+	// three move in lockstep. Defaults to 1 (no-op) if left zero.
+	Scale float64
+	// Filtering requests manual bilinear sampling for the content pass
+	// instead of the default exact nearest-texel fetch — set this while
+	// Scale is actively animating (see contentShaderSrc's Filtering
+	// uniform), not when it's at rest.
+	Filtering bool
+
 	// Shadow: a soft drop shadow drawn under the pane so it looks like
 	// it's floating. Radius 0 disables it.
 	ShadowColor   color.Color
 	ShadowRadius  float64
 	ShadowOffsetY float64
+}
+
+// CenterScalePoint scales the point (x,y) by factor around the center
+// (cx,cy). Used to keep a pane's body (DrawPane), shadow, cursor and
+// cursor trail all scaling in lockstep around the same point during an
+// open/close pop animation (Pane.Scale), even though they're drawn
+// through different paths (shaders here, plain vector draws in
+// client/draw.go).
+func CenterScalePoint(cx, cy, factor, x, y float64) (float64, float64) {
+	return cx + (x-cx)*factor, cy + (y-cy)*factor
+}
+
+// CenterScaleRect scales a rect by factor around its own center.
+func CenterScaleRect(x, y, w, h, factor float64) (sx, sy, sw, sh float64) {
+	cx, cy := x+w/2, y+h/2
+	sw, sh = w*factor, h*factor
+	sx, sy = cx-sw/2, cy-sh/2
+	return
 }
 
 // DebugSkipShader bypasses the Kage content shader and blits the raw
@@ -231,18 +286,32 @@ func DrawPane(dst *ebiten.Image, shaders *Shaders, p PaneDraw) {
 	if p.DeviceScale <= 0 {
 		p.DeviceScale = 1
 	}
+	scale := p.Scale
+	if scale <= 0 {
+		scale = 1
+	}
+	centerX, centerY := p.X+p.W/2, p.Y+p.H/2
+
+	// Shadow and frame are texture-independent rects, so scaling them
+	// around the pane's center is just scaling X/Y/W/H — reuse the same
+	// draw functions unchanged by handing them a pre-scaled copy.
+	scaled := p
+	scaled.X, scaled.Y, scaled.W, scaled.H = CenterScaleRect(p.X, p.Y, p.W, p.H, scale)
 
 	if p.ShadowRadius > 0 && p.ShadowColor != nil {
-		drawShadowPass(dst, shaders.Shadow, p, alpha)
+		drawShadowPass(dst, shaders.Shadow, scaled, alpha)
 	}
 
-	drawFramePass(dst, shaders.Frame, p, alpha)
+	drawFramePass(dst, shaders.Frame, scaled, alpha)
 
 	bounds := p.Texture.Bounds()
 	tw, th := float64(bounds.Dx()), float64(bounds.Dy())
 	clipW, clipH := min(tw, p.W), min(th, p.H)
 	// Inset the content's clip by the border width so it never draws
-	// over the border ring painted in the frame pass.
+	// over the border ring painted in the frame pass. Computed from the
+	// *real*, unscaled rect: how much of the texture to reveal is a
+	// function of actual layout geometry vs. the texture's stale
+	// cols/rows, not of the cosmetic open/close pop.
 	inset := p.BorderWidth
 	if inset*2 >= clipW || inset*2 >= clipH {
 		inset = 0
@@ -252,26 +321,63 @@ func DrawPane(dst *ebiten.Image, shaders *Shaders, p PaneDraw) {
 
 	if DebugSkipShader {
 		opts := &ebiten.DrawImageOptions{}
-		opts.GeoM.Translate(p.X, p.Y)
+		opts.GeoM.Translate(p.X-centerX, p.Y-centerY)
+		opts.GeoM.Scale(scale, scale)
+		opts.GeoM.Translate(centerX, centerY)
 		opts.ColorScale.ScaleAlpha(alpha)
 		dst.DrawImage(p.Texture, opts)
 		return
 	}
 
-	w, h := bounds.Dx(), bounds.Dy()
-	opts := &ebiten.DrawRectShaderOptions{}
-	opts.GeoM.Translate(p.X, p.Y)
-	opts.ColorScale.ScaleAlpha(alpha)
+	drawContentPass(dst, shaders.Content, p, centerX, centerY, scale, inset, clipW, clipH, alpha)
+}
+
+// drawContentPass draws the pane's content texture, anchored top-left
+// and clipped exactly like before (never stretched by real geometry
+// changes), then scales that already-clipped quad around the pane's
+// center by factor — the same transform drawFramePass/drawShadowPass
+// apply to their own rects, so the content visually pops in lockstep
+// with the border/shadow instead of just being cropped by a shrinking
+// clip window.
+//
+// DrawRectShader (used everywhere else in this file) requires its
+// destination rect to exactly match its source image's size, which
+// can't express "draw this texture onto a smaller-than-itself quad" —
+// so this is the one pass that needs DrawTrianglesShader, whose
+// (pixel-mode) Kage shaders drop that constraint.
+func drawContentPass(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, centerX, centerY, scale, inset, clipW, clipH float64, alpha float32) {
+	if clipW <= 0 || clipH <= 0 {
+		return
+	}
+	baseX, baseY := p.X+inset, p.Y+inset
+	dx, dy := CenterScalePoint(centerX, centerY, scale, baseX, baseY)
+	dw, dh := clipW*scale, clipH*scale
+
+	var filtering float32
+	if p.Filtering {
+		filtering = 1
+	}
+
+	vertices := [4]ebiten.Vertex{
+		{DstX: float32(dx), DstY: float32(dy), SrcX: 0, SrcY: 0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: alpha},
+		{DstX: float32(dx + dw), DstY: float32(dy), SrcX: float32(clipW), SrcY: 0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: alpha},
+		{DstX: float32(dx), DstY: float32(dy + dh), SrcX: 0, SrcY: float32(clipH), ColorR: 1, ColorG: 1, ColorB: 1, ColorA: alpha},
+		{DstX: float32(dx + dw), DstY: float32(dy + dh), SrcX: float32(clipW), SrcY: float32(clipH), ColorR: 1, ColorG: 1, ColorB: 1, ColorA: alpha},
+	}
+	indices := []uint16{0, 1, 2, 1, 3, 2}
+
+	opts := &ebiten.DrawTrianglesShaderOptions{}
 	opts.Images[0] = p.Texture
 	opts.Uniforms = map[string]any{
-		"Origin":      [2]float32{float32(p.X + inset), float32(p.Y + inset)},
-		"ClipSize":    [2]float32{float32(clipW), float32(clipH)},
+		"Origin":      [2]float32{float32(dx), float32(dy)},
+		"ClipSize":    [2]float32{float32(dw), float32(dh)},
 		"Radius":      float32(max(p.CornerRadius-inset, 0)),
 		"Brightness":  float32(p.Brightness),
 		"Saturation":  float32(p.Saturation),
 		"DeviceScale": float32(p.DeviceScale),
+		"Filtering":   filtering,
 	}
-	dst.DrawRectShader(w, h, shaders.Content, opts)
+	dst.DrawTrianglesShader(vertices[:], indices, shader, opts)
 }
 
 func drawFramePass(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, alpha float32) {
