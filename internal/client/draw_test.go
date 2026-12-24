@@ -203,3 +203,24 @@ func TestScene(t *testing.T) {
 		rendertest.WritePNG(t, filepath.Join(dir, "zoom-"+name+".png"), zoom)
 	}
 }
+
+func TestGlassHidesPanesBelow(t *testing.T) {
+	c := newDrawClient(t, 400, 300, 1)
+	c.cfg.Border.ShadowOpacity = 0
+	c.addTestPane(t, 1, 1, 50, 50, 300, 200, "\x1b[41m\x1b[2J").closing = true
+	top := c.addTestPane(t, 2, 1, 50, 50, 300, 200, "")
+	at := func() color.RGBA { return c.drawPixels().RGBAAt(300, 200) }
+
+	if got, want := at(), c.background(c.cfg.Colors.UnfocusedBackgroundOpacity); !near(got, want) {
+		t.Fatalf("glass over another pane = %v, want it over nothing: %v", got, want)
+	}
+	c.panes[1].Opacity.Jump(0)
+	alone := at()
+	c.panes[1].Opacity.Jump(1)
+	top.Opacity.Jump(0)
+	below := at()
+	top.Opacity.Jump(0.5)
+	if got := at().R; math.Abs(float64(got)-(float64(alone.R)+float64(below.R))/2) > 2 {
+		t.Fatalf("half faded red = %d, want midway between %d and %d", got, alone.R, below.R)
+	}
+}

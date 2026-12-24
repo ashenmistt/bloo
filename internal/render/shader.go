@@ -5,6 +5,7 @@ package render
 import (
 	"image/color"
 	"math"
+	"slices"
 
 	"github.com/hajimehoshi/ebiten/v2"
 )
@@ -262,6 +263,12 @@ func (p *PaneDraw) shape() (cx, cy, hw, hh, radius float64) {
 	return p.X + p.W/2, p.Y + p.H/2, hw, hh, radius
 }
 
+func (p *PaneDraw) overlaps(q PaneDraw) bool {
+	px, py, phw, phh, _ := p.shape()
+	qx, qy, qhw, qhh, _ := q.shape()
+	return q.visible() && math.Abs(px-qx) < phw+qhw && math.Abs(py-qy) < phh+qhh
+}
+
 // CenterScalePoint scales the point (x,y) by factor around (cx,cy), so
 // overlays like the cursor follow a pane's pop.
 func CenterScalePoint(cx, cy, factor, x, y float64) (float64, float64) {
@@ -334,6 +341,29 @@ func (s *Shaders) DrawPane(dst *ebiten.Image, p *PaneDraw) {
 	u.opts.Images[0] = nil
 }
 
+// DrawPanes draws panes bottom to top. Where one overlaps those below, it
+// replaces them in proportion to its opacity instead of blending over
+// them: glass shows the desktop, never another pane's text.
+func (s *Shaders) DrawPanes(dst *ebiten.Image, panes []PaneDraw) {
+	for i := range panes {
+		p := &panes[i]
+		if p.visible() && slices.ContainsFunc(panes[:i], p.overlaps) {
+			s.punchOut(dst, p)
+			s.pane.opts.Blend = ebiten.BlendLighter // already made room for
+		}
+		s.DrawPane(dst, p)
+		s.pane.opts.Blend = ebiten.BlendSourceOver
+	}
+}
+
+func (s *Shaders) punchOut(dst *ebiten.Image, p *PaneDraw) {
+	cx, cy, hw, hh, radius := p.shape()
+	s.punch.set("Half", float32(hw), float32(hh))
+	s.punch.set("Radius", float32(radius))
+	s.quad(cx, cy, hw+1, hh+1, p)
+	s.draw(dst, s.punch)
+}
+
 // DrawShadows draws every pane's shadow onto dst, before any pane body.
 // They accumulate in scratch (same size as dst) with a max blend, so
 // overlapping shadows don't compound; then each pane's interior is
@@ -364,15 +394,9 @@ func (s *Shaders) DrawShadows(dst, scratch *ebiten.Image, panes []PaneDraw) {
 		return
 	}
 	for i := range panes {
-		p := &panes[i]
-		if !p.visible() {
-			continue
+		if p := &panes[i]; p.visible() {
+			s.punchOut(scratch, p)
 		}
-		cx, cy, hw, hh, radius := p.shape()
-		s.punch.set("Half", float32(hw), float32(hh))
-		s.punch.set("Radius", float32(radius))
-		s.quad(cx, cy, hw+1, hh+1, p)
-		s.draw(scratch, s.punch)
 	}
 	dst.DrawImage(scratch, nil)
 }

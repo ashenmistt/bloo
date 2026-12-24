@@ -106,9 +106,7 @@ func (c *Client) drawPanes(screen *ebiten.Image, panes []placedPane) {
 
 	c.ensureShadowScratch(screen.Bounds().Dx(), screen.Bounds().Dy())
 	c.shaders.DrawShadows(screen, c.shadowScratch, draws)
-	for i := range draws {
-		c.shaders.DrawPane(screen, &draws[i])
-	}
+	c.shaders.DrawPanes(screen, draws)
 
 	for _, p := range panes {
 		if p.ID == c.focused {
