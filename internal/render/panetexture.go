@@ -3,6 +3,7 @@ package render
 import (
 	"image"
 	"image/color"
+	"math"
 
 	"github.com/hajimehoshi/ebiten/v2"
 
@@ -33,35 +34,26 @@ type PaneTexture struct {
 	// pixel at any Retina scale instead of a fixed "1" that would look
 	// proportionally thinner as physical resolution goes up).
 	lineThickness float64
-	// backgroundOpacity (0..1) scales the alpha of the base, whole-
-	// texture background fill only — see Render, where it's applied as
-	// an independent alphaScale on that one quad, not baked into bg
-	// itself, so it can never leak into anything drawn on top of it
-	// (glyphs, underline/strikethrough, and per-cell explicit
-	// backgrounds all keep their own full alpha regardless of this).
-	backgroundOpacity float64
 
 	defaultFg, defaultBg color.Color
+	// background is the terminal's default background as of the last
+	// Render (programs can change it with OSC 11).
+	background color.Color
 
 	// vertices/indices are reused across Render calls (truncated to
 	// length 0, capacity kept) to avoid steady-state per-frame
 	// allocations once warmed up.
 	vertices []ebiten.Vertex
-	indices  []uint16
+	indices  []uint32
 }
 
-func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color, padding, lineThickness, backgroundOpacity float64) *PaneTexture {
-	if padding < 0 {
-		padding = 0
-	}
+// NewPaneTexture's last parameter is unused: background opacity is the
+// compositor's job, see PaneDraw.BackgroundOpacity.
+func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color, padding, lineThickness, _ float64) *PaneTexture {
+	// Whole pixels, or every glyph would be resampled off-grid.
+	padding = max(math.Round(padding), 0)
 	if lineThickness < 1 {
 		lineThickness = 1
-	}
-	if backgroundOpacity < 0 {
-		backgroundOpacity = 0
-	}
-	if backgroundOpacity > 1 {
-		backgroundOpacity = 1
 	}
 	cellW, cellH := atlas.CellSize()
 	w := int(cellW*float64(cols) + 2*padding)
@@ -73,19 +65,23 @@ func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Col
 		h = 1
 	}
 	return &PaneTexture{
-		atlas:             atlas,
-		img:               ebiten.NewImage(w, h),
-		cols:              cols,
-		rows:              rows,
-		padding:           padding,
-		lineThickness:     lineThickness,
-		backgroundOpacity: backgroundOpacity,
-		defaultFg:         defaultFg,
-		defaultBg:         defaultBg,
+		atlas:         atlas,
+		img:           ebiten.NewImage(w, h),
+		cols:          cols,
+		rows:          rows,
+		padding:       padding,
+		lineThickness: lineThickness,
+		defaultFg:     defaultFg,
+		defaultBg:     defaultBg,
+		background:    defaultBg,
 	}
 }
 
+// Image is transparent wherever a cell has the default background.
 func (pt *PaneTexture) Image() *ebiten.Image { return pt.img }
+
+// Background is the default background colour to composite Image over.
+func (pt *PaneTexture) Background() color.Color { return pt.background }
 
 func (pt *PaneTexture) PixelSize() (w, h int) {
 	b := pt.img.Bounds()
@@ -108,6 +104,7 @@ func (pt *PaneTexture) Resize(cols, rows int) {
 	if h < 1 {
 		h = 1
 	}
+	pt.img.Deallocate()
 	pt.img = ebiten.NewImage(w, h)
 	pt.cols, pt.rows = cols, rows
 }
@@ -123,6 +120,7 @@ func (pt *PaneTexture) Render(term vt.Terminal) {
 	if bg == nil {
 		bg = pt.defaultBg
 	}
+	pt.background = bg
 	defFg := term.ForegroundColor()
 	if defFg == nil {
 		defFg = pt.defaultFg
@@ -130,16 +128,6 @@ func (pt *PaneTexture) Render(term vt.Terminal) {
 
 	pt.vertices = pt.vertices[:0]
 	pt.indices = pt.indices[:0]
-
-	// Base layer: the whole texture (padding margin included) in the
-	// pane's background color, so the breathing-room border around the
-	// text is that color rather than leftover transparency. Scaled by
-	// backgroundOpacity (not baked into bg) so it's the only thing this
-	// opacity ever applies to — every quad appended after this one
-	// (per-cell explicit backgrounds, glyphs, underline/strikethrough)
-	// uses its own full alpha and draws over it normally.
-	bounds := pt.img.Bounds()
-	pt.appendQuadAlpha(0, 0, float32(bounds.Dx()), float32(bounds.Dy()), pt.atlas.WhiteRect, bg, float32(pt.backgroundOpacity))
 
 	for y := 0; y < pt.rows; y++ {
 		x := 0
@@ -154,7 +142,7 @@ func (pt *PaneTexture) Render(term vt.Terminal) {
 		}
 	}
 
-	pt.img.DrawTriangles(pt.vertices, pt.indices, pt.atlas.Image(), nil)
+	pt.img.DrawTriangles32(pt.vertices, pt.indices, pt.atlas.Image(), nil)
 }
 
 func (pt *PaneTexture) appendCell(cell vt.Cell, col, row int, cellW, cellH float64, defFg, defBg color.Color) {
@@ -162,31 +150,36 @@ func (pt *PaneTexture) appendCell(cell vt.Cell, col, row int, cellW, cellH float
 	if fg == nil {
 		fg = defFg
 	}
+	explicitBg := bgc != nil
 	if bgc == nil {
 		bgc = defBg
 	}
 	if cell.Attrs.Has(vt.AttrReverse) {
 		fg, bgc = bgc, fg
+		explicitBg = true
 	}
 
 	px, py := float32(float64(col)*cellW+pt.padding), float32(float64(row)*cellH+pt.padding)
 	w := float32(cellW * float64(max(cell.Width, 1)))
 	ch := float32(cellH)
 
-	// Only fill the bg if it differs from the texture's already-filled
-	// default background, to avoid redundant (if cheap) quads.
-	if !colorsEqual(bgc, defBg) {
+	// Explicit even when it equals the default colour: only cells with
+	// no background of their own are see-through.
+	if explicitBg {
 		pt.appendQuad(px, py, w, ch, pt.atlas.WhiteRect, bgc)
 	}
 
 	if cell.Content != "" && cell.Content != " " && !cell.Attrs.Has(vt.AttrConceal) {
 		rect := pt.atlas.GlyphRect(cell.Content, cell.Attrs.Has(vt.AttrBold), cell.Attrs.Has(vt.AttrItalic), cell.Width)
+		// The tile has a one pixel gutter; sampling it too would squeeze
+		// the glyph and drop a column.
+		rect.Max = rect.Min.Add(image.Pt(int(w), int(ch)))
 		glyphColor := fg
-		alphaScale := float32(1)
 		if cell.Attrs.Has(vt.AttrFaint) {
-			alphaScale = 0.6
+			// Mixed, not translucent, so faint text stays opaque on glass.
+			glyphColor = mixColors(bgc, fg, 0.6)
 		}
-		pt.appendQuadAlpha(px, py, w, ch, rect, glyphColor, alphaScale)
+		pt.appendQuad(px, py, w, ch, rect, glyphColor)
 	}
 
 	if cell.Attrs.Has(vt.AttrUnderline) {
@@ -202,17 +195,12 @@ func (pt *PaneTexture) appendCell(cell vt.Cell, col, row int, cellW, cellH float
 // buffer as two triangles, sampling src (either a glyph's rect or the
 // atlas's reserved white patch) from the shared atlas image.
 func (pt *PaneTexture) appendQuad(x, y, w, h float32, src image.Rectangle, clr color.Color) {
-	pt.appendQuadAlpha(x, y, w, h, src, clr, 1)
-}
-
-func (pt *PaneTexture) appendQuadAlpha(x, y, w, h float32, src image.Rectangle, clr color.Color, alphaScale float32) {
 	r, g, b, a := straightAlphaFloats(clr)
-	a *= alphaScale
 
 	sx0, sy0 := float32(src.Min.X), float32(src.Min.Y)
 	sx1, sy1 := float32(src.Max.X), float32(src.Max.Y)
 
-	base := uint16(len(pt.vertices))
+	base := uint32(len(pt.vertices))
 	pt.vertices = append(pt.vertices,
 		ebiten.Vertex{DstX: x, DstY: y, SrcX: sx0, SrcY: sy0, ColorR: r, ColorG: g, ColorB: b, ColorA: a},
 		ebiten.Vertex{DstX: x + w, DstY: y, SrcX: sx1, SrcY: sy0, ColorR: r, ColorG: g, ColorB: b, ColorA: a},
@@ -244,13 +232,12 @@ func straightAlphaFloats(c color.Color) (r, g, b, a float32) {
 	return
 }
 
-func colorsEqual(a, b color.Color) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
+// mixColors blends from a (t=0) to b (t=1).
+func mixColors(a, b color.Color, t float64) color.Color {
 	ar, ag, ab, aa := a.RGBA()
 	br, bg, bb, ba := b.RGBA()
-	return ar == br && ag == bg && ab == bb && aa == ba
+	mix := func(x, y uint32) uint16 { return uint16(math.Round(float64(x) + (float64(y)-float64(x))*t)) }
+	return color.RGBA64{R: mix(ar, br), G: mix(ag, bg), B: mix(ab, bb), A: mix(aa, ba)}
 }
 
 // CellOrigin returns the top-left pixel of cell (col,row) within the
