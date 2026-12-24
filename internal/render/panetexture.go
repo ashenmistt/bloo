@@ -33,6 +33,13 @@ type PaneTexture struct {
 	// pixel at any Retina scale instead of a fixed "1" that would look
 	// proportionally thinner as physical resolution goes up).
 	lineThickness float64
+	// backgroundOpacity (0..1) scales the alpha of the base, whole-
+	// texture background fill only — see Render, where it's applied as
+	// an independent alphaScale on that one quad, not baked into bg
+	// itself, so it can never leak into anything drawn on top of it
+	// (glyphs, underline/strikethrough, and per-cell explicit
+	// backgrounds all keep their own full alpha regardless of this).
+	backgroundOpacity float64
 
 	defaultFg, defaultBg color.Color
 
@@ -43,12 +50,18 @@ type PaneTexture struct {
 	indices  []uint16
 }
 
-func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color, padding, lineThickness float64) *PaneTexture {
+func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Color, padding, lineThickness, backgroundOpacity float64) *PaneTexture {
 	if padding < 0 {
 		padding = 0
 	}
 	if lineThickness < 1 {
 		lineThickness = 1
+	}
+	if backgroundOpacity < 0 {
+		backgroundOpacity = 0
+	}
+	if backgroundOpacity > 1 {
+		backgroundOpacity = 1
 	}
 	cellW, cellH := atlas.CellSize()
 	w := int(cellW*float64(cols) + 2*padding)
@@ -60,14 +73,15 @@ func NewPaneTexture(atlas *Atlas, cols, rows int, defaultFg, defaultBg color.Col
 		h = 1
 	}
 	return &PaneTexture{
-		atlas:         atlas,
-		img:           ebiten.NewImage(w, h),
-		cols:          cols,
-		rows:          rows,
-		padding:       padding,
-		lineThickness: lineThickness,
-		defaultFg:     defaultFg,
-		defaultBg:     defaultBg,
+		atlas:             atlas,
+		img:               ebiten.NewImage(w, h),
+		cols:              cols,
+		rows:              rows,
+		padding:           padding,
+		lineThickness:     lineThickness,
+		backgroundOpacity: backgroundOpacity,
+		defaultFg:         defaultFg,
+		defaultBg:         defaultBg,
 	}
 }
 
@@ -119,9 +133,13 @@ func (pt *PaneTexture) Render(term vt.Terminal) {
 
 	// Base layer: the whole texture (padding margin included) in the
 	// pane's background color, so the breathing-room border around the
-	// text is that color rather than leftover transparency.
+	// text is that color rather than leftover transparency. Scaled by
+	// backgroundOpacity (not baked into bg) so it's the only thing this
+	// opacity ever applies to — every quad appended after this one
+	// (per-cell explicit backgrounds, glyphs, underline/strikethrough)
+	// uses its own full alpha and draws over it normally.
 	bounds := pt.img.Bounds()
-	pt.appendQuad(0, 0, float32(bounds.Dx()), float32(bounds.Dy()), pt.atlas.WhiteRect, bg)
+	pt.appendQuadAlpha(0, 0, float32(bounds.Dx()), float32(bounds.Dy()), pt.atlas.WhiteRect, bg, float32(pt.backgroundOpacity))
 
 	for y := 0; y < pt.rows; y++ {
 		x := 0

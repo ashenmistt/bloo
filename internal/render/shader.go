@@ -226,14 +226,14 @@ type PaneDraw struct {
 // background/border/shadow passes still run normally.
 var DebugSkipShader = os.Getenv("BLOO_SKIP_SHADER") != ""
 
+// DrawPane draws one pane's frame (background/border/glow) and content
+// passes. It deliberately does NOT draw the pane's shadow — see
+// DrawPaneShadow and its own doc comment for why that has to be a
+// separate, workspace-wide pass rather than part of this per-pane call.
 func DrawPane(dst *ebiten.Image, shaders *Shaders, p PaneDraw) {
 	alpha := float32(p.Opacity)
 	if p.DeviceScale <= 0 {
 		p.DeviceScale = 1
-	}
-
-	if p.ShadowRadius > 0 && p.ShadowColor != nil {
-		drawShadowPass(dst, shaders.Shadow, p, alpha)
 	}
 
 	drawFramePass(dst, shaders.Frame, p, alpha)
@@ -303,7 +303,34 @@ func drawFramePass(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, alpha f
 	dst.DrawRectShader(w, h, shader, opts)
 }
 
-func drawShadowPass(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, alpha float32) {
+// DrawPaneShadow draws just one pane's drop shadow. It is deliberately
+// NOT called from DrawPane: a workspace has one shadow-colored pane per
+// pane, each extending past its own rect by ShadowRadius (into the gaps
+// between panes), and the caller is expected to draw every visible
+// pane's shadow — across the WHOLE workspace — before drawing any
+// pane's body (DrawPane). Per-pane interleaving (shadow+body, then next
+// pane's shadow+body, ...) lets a later pane's shadow land on top of an
+// earlier pane's already-painted, fully opaque body, darkening it; a
+// single shadows-then-bodies pass order fixes that regardless of
+// iteration order, since every body is painted (opaque, by default)
+// strictly after every shadow.
+//
+// blend controls how this shadow composites with whatever's already in
+// dst. Pass nil for ordinary alpha-over (fine for a single pane drawn
+// directly to the screen). When accumulating more than one pane's
+// shadow into a shared scratch layer before compositing it once (so two
+// panes' shadows overlapping in the gap between them don't stack darker
+// than either shadow alone — ordinary alpha-over blending would
+// compound them), pass a Blend with BlendOperationRGB/Alpha set to
+// BlendOperationMax: since every shadow here is pure black at varying
+// alpha, c_out = max(c_dst, c_src) stays 0 regardless (black has no RGB
+// to compare), while α_out = max(α_dst, α_src) takes whichever pane's
+// shadow is strongest at that pixel instead of adding them together.
+func DrawPaneShadow(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, blend *ebiten.Blend) {
+	if p.ShadowRadius <= 0 || p.ShadowColor == nil {
+		return
+	}
+	alpha := float32(p.Opacity)
 	margin := p.ShadowRadius
 	w, h := int(p.W+2*margin), int(p.H+2*margin+p.ShadowOffsetY)
 	if w < 1 || h < 1 {
@@ -320,6 +347,9 @@ func drawShadowPass(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, alpha 
 	opts := &ebiten.DrawRectShaderOptions{}
 	opts.GeoM.Translate(x, y)
 	opts.ColorScale.ScaleAlpha(alpha)
+	if blend != nil {
+		opts.Blend = *blend
+	}
 	opts.Uniforms = map[string]any{
 		"Origin":      [2]float32{float32(p.X), float32(p.Y + p.ShadowOffsetY)},
 		"PaneSize":    [2]float32{float32(p.W), float32(p.H)},
@@ -328,6 +358,14 @@ func drawShadowPass(dst *ebiten.Image, shader *ebiten.Shader, p PaneDraw, alpha 
 		"ShadowColor": colorToFloatsAlpha(p.ShadowColor, 0.9),
 	}
 	dst.DrawRectShader(w, h, shader, opts)
+}
+
+// BlendMax is a blend where both the RGB and alpha operations take the
+// max of source and destination — see DrawPaneShadow's doc comment for
+// why accumulating shadows needs this instead of ordinary alpha-over.
+var BlendMax = ebiten.Blend{
+	BlendOperationRGB:   ebiten.BlendOperationMax,
+	BlendOperationAlpha: ebiten.BlendOperationMax,
 }
 
 func colorToFloats(c color.Color) [4]float32 {

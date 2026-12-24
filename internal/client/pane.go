@@ -106,11 +106,11 @@ func (p *Pane) takeInbox() []byte {
 func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render.Atlas, x, y, w, h float64, cfg *config.Config, scale float64, sendInput func([]byte)) *Pane {
 	term := vt.NewGhosttyTerminal(cols, rows)
 	term.SetDefaultColors(parseHexColor(cfg.Colors.Background), parseHexColor(cfg.Colors.Foreground))
-	padding, lineThickness := paneTextureMetrics(cfg, scale)
+	padding, lineThickness, backgroundOpacity := paneTextureMetrics(cfg, scale)
 	p := &Pane{
 		ID: id, Workspace: workspace, Cwd: cwd,
 		Term:    term,
-		Texture: render.NewPaneTexture(atlas, cols, rows, parseHexColor(cfg.Colors.Foreground), parseHexColor(cfg.Colors.Background), padding, lineThickness),
+		Texture: render.NewPaneTexture(atlas, cols, rows, parseHexColor(cfg.Colors.Foreground), parseHexColor(cfg.Colors.Background), padding, lineThickness, backgroundOpacity),
 		Cols:    cols, Rows: rows,
 		X: anim.NewBezier(x, anim.Snappy, 0), Y: anim.NewBezier(y, anim.Snappy, 0),
 		W: anim.NewBezier(w, anim.Snappy, 0), H: anim.NewBezier(h, anim.Snappy, 0),
@@ -139,8 +139,8 @@ func NewPane(id uint32, workspace int, cwd string, cols, rows int, atlas *render
 // config dimension is scaled exactly once, here — both NewPane and
 // Client.rescale (which rebuilds every pane's texture when the scale
 // changes) go through this one place.
-func paneTextureMetrics(cfg *config.Config, scale float64) (padding, lineThickness float64) {
-	return cfg.Font.InnerPadding * scale, math.Max(math.Round(scale), 1)
+func paneTextureMetrics(cfg *config.Config, scale float64) (padding, lineThickness, backgroundOpacity float64) {
+	return cfg.Font.InnerPadding * scale, math.Max(math.Round(scale), 1), cfg.Colors.BackgroundOpacity
 }
 
 // drainQueryReplies runs for the pane's whole lifetime, exiting once

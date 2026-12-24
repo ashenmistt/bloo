@@ -58,6 +58,13 @@ type Client struct {
 	atlas   *render.Atlas
 	shaders *render.Shaders
 
+	// shadowScratch is reused across frames (see draw.go's drawWorkspace)
+	// as the accumulation target for every visible pane's shadow, so
+	// overlapping shadows can be combined with a max blend before being
+	// composited onto the real screen once — see render.DrawPaneShadow's
+	// doc comment for why that order/blend matters.
+	shadowScratch *ebiten.Image
+
 	panes      map[uint32]*Pane
 	closing    map[uint32]bool
 	workspaces map[int]*layout.Node
@@ -692,11 +699,11 @@ func (c *Client) rescale(scale float64) {
 		return
 	}
 	c.atlas = atlas
-	padding, lineThickness := paneTextureMetrics(c.cfg, scale)
+	padding, lineThickness, backgroundOpacity := paneTextureMetrics(c.cfg, scale)
 	for _, p := range c.panes {
 		p.Texture = render.NewPaneTexture(c.atlas, p.Cols, p.Rows,
 			parseHexColor(c.cfg.Colors.Foreground), parseHexColor(c.cfg.Colors.Background),
-			padding, lineThickness)
+			padding, lineThickness, backgroundOpacity)
 		p.Dirty = true
 	}
 	cw, ch := c.atlas.CellSize()

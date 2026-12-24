@@ -3,6 +3,7 @@ package client
 import (
 	"image/color"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -50,6 +51,14 @@ func (c *Client) drawTransition(screen *ebiten.Image) {
 	c.drawWorkspace(screen, t.to, -inOffset)
 }
 
+// drawWorkspace draws every visible pane in ws in four explicit passes
+// — all shadows, all pane bodies, then the focused pane's cursor — over
+// a stable (sorted by ID, not Go's randomized map iteration) pane
+// order, rather than drawing each pane's shadow+body+cursor together
+// before moving to the next. Interleaving them let one pane's shadow
+// land on top of an already-painted neighbor (or itself be covered
+// wrongly), since draw order followed random map iteration; see
+// render.DrawPaneShadow's doc comment for the shadow pass specifically.
 func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 	unfocusedColor := parseHexColor(c.cfg.Border.UnfocusedColor)
 	gradA := parseHexColor(c.cfg.Border.GradientColorA)
@@ -57,7 +66,16 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 	bg := parseHexColor(c.cfg.Colors.Background)
 	shadowColor := color.Black
 
-	for id, p := range c.panesInWorkspace(ws) {
+	panes := c.panesInWorkspace(ws)
+	ids := make([]uint32, 0, len(panes))
+	for id := range panes {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	draws := make([]render.PaneDraw, len(ids))
+	for i, id := range ids {
+		p := panes[id]
 		focus := p.BorderFocus.Value()
 		brightness := lerpF(c.cfg.Border.UnfocusedBrightness, 1.0, focus)
 		saturation := lerpF(c.cfg.Border.UnfocusedSaturation, 1.0, focus)
@@ -67,7 +85,7 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 		// back to 0 — see setFocus).
 		glow := focus*0.6 + p.PulseGlow.Value()*0.8
 
-		render.DrawPane(screen, c.shaders, render.PaneDraw{
+		draws[i] = render.PaneDraw{
 			Texture:         p.Texture.Image(),
 			X:               p.X.Value() + xOffset,
 			Y:               p.Y.Value(),
@@ -89,13 +107,57 @@ func (c *Client) drawWorkspace(screen *ebiten.Image, ws int, xOffset float64) {
 			ShadowRadius:    c.cfg.Border.ShadowRadius * c.scale,
 			ShadowOffsetY:   c.cfg.Border.ShadowOffsetY * c.scale,
 			DeviceScale:     c.scale,
-		})
-
-		if id == c.focused && !p.Term.CursorHidden() {
-			c.drawCursorTrail(screen, p, xOffset)
-			c.drawCursor(screen, p, xOffset)
 		}
 	}
+
+	// Pass 1: every pane's shadow, accumulated into a shared scratch
+	// layer with a max blend (so two shadows overlapping in a gap take
+	// the stronger one instead of compounding darker than either
+	// alone), then composited onto the screen once with ordinary
+	// alpha-over blending.
+	c.ensureShadowScratch(screen.Bounds().Dx(), screen.Bounds().Dy())
+	c.shadowScratch.Clear()
+	for _, pd := range draws {
+		render.DrawPaneShadow(c.shadowScratch, c.shaders.Shadow, pd, &render.BlendMax)
+	}
+	screen.DrawImage(c.shadowScratch, nil)
+
+	// Pass 2: every pane's body (background/border/glow + content). Each
+	// pane's own background fill is opaque by default (see
+	// BackgroundOpacity), which is what "clips" that pane's and its
+	// neighbors' shadows out of its interior — painted strictly after
+	// every shadow, nothing drawn in pass 1 is visible once pass 2 is
+	// done except whatever a translucent background intentionally lets
+	// show through.
+	for _, pd := range draws {
+		render.DrawPane(screen, c.shaders, pd)
+	}
+
+	// Pass 3: the focused pane's cursor, drawn last so it's never
+	// covered by any pane's body.
+	for _, id := range ids {
+		if id != c.focused {
+			continue
+		}
+		p := panes[id]
+		if p.Term.CursorHidden() {
+			continue
+		}
+		c.drawCursorTrail(screen, p, xOffset)
+		c.drawCursor(screen, p, xOffset)
+	}
+}
+
+// ensureShadowScratch (re)allocates shadowScratch when the screen size
+// changes (window resize/Retina scale change) or on first use.
+func (c *Client) ensureShadowScratch(w, h int) {
+	if c.shadowScratch != nil {
+		b := c.shadowScratch.Bounds()
+		if b.Dx() == w && b.Dy() == h {
+			return
+		}
+	}
+	c.shadowScratch = ebiten.NewImage(w, h)
 }
 
 func (c *Client) drawCursorTrail(screen *ebiten.Image, p *Pane, xOffset float64) {
@@ -156,13 +218,19 @@ func (c *Client) drawCursor(screen *ebiten.Image, p *Pane, xOffset float64) {
 // ScreenTransparent: true} — a Hyprland-style translucent window,
 // ported to bloo's single window-level compositor. Pane content
 // itself stays fully opaque (see drawWorkspace's own bg).
+//
+// This fill is also exactly what's visible in the gaps between panes
+// (nothing else draws there), so BackgroundOpacity — "pane backgrounds
+// and gaps" — multiplies in too, independent of and on top of
+// WindowOpacity, the same way PaneOpacity and the pane fade-animation's
+// own Opacity already multiply together elsewhere in this file.
 func windowBackgroundColor(cfg *config.Config) color.Color {
 	c := parseHexColor(cfg.Colors.Background)
 	r, g, b, _ := c.RGBA()
 	// 0 is a legitimate, intentional value here (fully clear chrome,
 	// the default) — unlike PaneOpacity, there is no "unset" sentinel
 	// to recover, so this does not fall back to 1 when alpha is 0.
-	alpha := cfg.Colors.WindowOpacity
+	alpha := cfg.Colors.WindowOpacity * cfg.Colors.BackgroundOpacity
 	return color.RGBA{
 		R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8),
 		A: uint8(alpha * 0xff),

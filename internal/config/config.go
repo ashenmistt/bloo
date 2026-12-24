@@ -70,11 +70,22 @@ type Colors struct {
 	// (ScreenTransparent is set in cmd/bloo) — 0 means fully clear, so
 	// only the panes themselves are visible floating over the desktop.
 	WindowOpacity float64
-	// PaneOpacity is each pane's own "glass" background alpha (0..1),
-	// independent of WindowOpacity and of the fade-in/out animation
-	// (the two multiply together). This is what gives panes a frosted,
-	// semi-transparent look rather than a solid card.
+	// PaneOpacity is each pane's own overall alpha (0..1) multiplier —
+	// border, glow and content all fade together, via a blanket
+	// draw-call alpha scale (see client/draw.go's drawWorkspace). It's
+	// mainly the pane open/close fade-in/out; it is NOT what makes just
+	// the background translucent while text/border/cursor stay crisp —
+	// that's BackgroundOpacity.
 	PaneOpacity float64
+	// BackgroundOpacity is the alpha (0..1) of pane backgrounds and the
+	// gaps between/around them specifically — never text, the cursor,
+	// borders/glow, or a cell with its own explicitly-set background
+	// (an SGR background color always stays opaque; see
+	// render.PaneTexture.Render). Baked directly into those background
+	// colors rather than applied as a blanket alpha scale like
+	// PaneOpacity/WindowOpacity, so it can't affect anything drawn on
+	// top of them.
+	BackgroundOpacity float64
 }
 
 type Event struct {
@@ -143,9 +154,10 @@ func Default() *Config {
 		Colors: Colors{
 			// App chrome is fully clear: only the panes themselves
 			// float over the desktop. Panes get their own frosted
-			// "glass" look via PaneOpacity instead.
-			WindowOpacity: 0,
-			PaneOpacity:   0.82,
+			// "glass" look via BackgroundOpacity instead.
+			WindowOpacity:     0,
+			PaneOpacity:       0.82,
+			BackgroundOpacity: 0.80,
 		},
 		Animation: Animation{
 			Curves: map[string][4]float64{
@@ -221,11 +233,12 @@ type rawBorder struct {
 }
 
 type rawColors struct {
-	Background    *string     `toml:"background"`
-	Foreground    *string     `toml:"foreground"`
-	Palette       *[16]string `toml:"palette"`
-	WindowOpacity *float64    `toml:"window_opacity"`
-	PaneOpacity   *float64    `toml:"pane_opacity"`
+	Background        *string     `toml:"background"`
+	Foreground        *string     `toml:"foreground"`
+	Palette           *[16]string `toml:"palette"`
+	WindowOpacity     *float64    `toml:"window_opacity"`
+	PaneOpacity       *float64    `toml:"pane_opacity"`
+	BackgroundOpacity *float64    `toml:"background_opacity"`
 }
 
 type rawAnimation struct {
@@ -349,6 +362,9 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 		}
 		if c.PaneOpacity != nil {
 			cfg.Colors.PaneOpacity = *c.PaneOpacity
+		}
+		if c.BackgroundOpacity != nil {
+			cfg.Colors.BackgroundOpacity = *c.BackgroundOpacity
 		}
 	}
 	if raw.Animation != nil {

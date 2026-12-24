@@ -29,7 +29,7 @@ func TestPaneTextureRendersWithoutPanicking(t *testing.T) {
 	term.Write([]byte("hello \x1b[1;31mworld\x1b[0m"))
 
 	const padding = 11.0
-	pt := NewPaneTexture(atlas, 20, 5, color.White, color.Black, padding, 1)
+	pt := NewPaneTexture(atlas, 20, 5, color.White, color.Black, padding, 1, 1)
 	pt.Render(term)
 
 	w, h := pt.PixelSize()
@@ -45,7 +45,7 @@ func TestPaneTextureResize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAtlas: %v", err)
 	}
-	pt := NewPaneTexture(atlas, 10, 5, color.White, color.Black, 11, 1)
+	pt := NewPaneTexture(atlas, 10, 5, color.White, color.Black, 11, 1, 1)
 	w1, h1 := pt.PixelSize()
 	pt.Resize(20, 10)
 	w2, h2 := pt.PixelSize()
