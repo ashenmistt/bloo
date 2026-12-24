@@ -70,21 +70,10 @@ type Colors struct {
 	// (ScreenTransparent is set in cmd/bloo) — 0 means fully clear, so
 	// only the panes themselves are visible floating over the desktop.
 	WindowOpacity float64
-	// PaneOpacity is each pane's own overall alpha (0..1) multiplier —
-	// border, glow and content all fade together, via a blanket
-	// draw-call alpha scale (see client/draw.go's drawWorkspace). It's
-	// mainly the pane open/close fade-in/out; it is NOT what makes just
-	// the background translucent while text/border/cursor stay crisp —
-	// that's BackgroundOpacity.
+	// PaneOpacity (0..1) fades whole panes, text and border included.
 	PaneOpacity float64
-	// BackgroundOpacity is the alpha (0..1) of pane backgrounds and the
-	// gaps between/around them specifically — never text, the cursor,
-	// borders/glow, or a cell with its own explicitly-set background
-	// (an SGR background color always stays opaque; see
-	// render.PaneTexture.Render). Baked directly into those background
-	// colors rather than applied as a blanket alpha scale like
-	// PaneOpacity/WindowOpacity, so it can't affect anything drawn on
-	// top of them.
+	// BackgroundOpacity (0..1) is how solid the focused pane's glass is.
+	// Text, borders and cells with their own background stay opaque.
 	BackgroundOpacity float64
 	// UnfocusedBackgroundOpacity replaces BackgroundOpacity on panes
 	// without focus; the two crossfade as focus moves.

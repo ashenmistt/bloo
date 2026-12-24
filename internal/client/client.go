@@ -283,7 +283,7 @@ func (c *Client) enqueueControl(fn func()) {
 	c.controlMu.Lock()
 	c.controlQueue = append(c.controlQueue, fn)
 	c.controlMu.Unlock()
-	ebiten.ScheduleFrame() //nolint:staticcheck // see cmd/bloo's note on FPSModeVsyncOffMinimum
+	ebiten.ScheduleFrame() //nolint:staticcheck // wakes platform.IdleUntilEvent
 }
 
 func (c *Client) drainControlQueue() {
@@ -396,7 +396,7 @@ func (c *Client) enqueueOutput(paneID uint32, data []byte) {
 	// and drawn even if nothing was animating when it arrived (a
 	// background process printing while idle shouldn't just sit there
 	// stale until the next keypress).
-	ebiten.ScheduleFrame() //nolint:staticcheck // see cmd/bloo's note on FPSModeVsyncOffMinimum
+	ebiten.ScheduleFrame() //nolint:staticcheck // wakes platform.IdleUntilEvent
 }
 
 func (c *Client) takeOutputQueue() []outputMsg {
